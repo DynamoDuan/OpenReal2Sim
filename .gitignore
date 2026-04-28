@@ -1,8 +1,13 @@
 # Project
 data/
 outputs/
+
+# Benchmark run artifacts (large images/videos)
+benchmark/output/
+benchmark_backup*.tar.gz
 .gradio/
 third_party/IsaacLab
+third_party/curobo
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
