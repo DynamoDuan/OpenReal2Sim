@@ -37,7 +37,10 @@ from isaaclab.managers import (
 # Task-specific MDP helpers (adjust path if needed)
 import isaaclab_tasks.manager_based.manipulation.lift.mdp as mdp
 
-from sim_utils_demo.demo_sim_utils import get_openreal2sim_root, resolve_docker_paths_in_scene_dict
+from benchmark.sim_env.sim_utils_demo.demo_sim_utils import (
+    get_openreal2sim_root,
+    resolve_docker_paths_in_scene_dict,
+)
 
 from dataclasses import dataclass, MISSING
 

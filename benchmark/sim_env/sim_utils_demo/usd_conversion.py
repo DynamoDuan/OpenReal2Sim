@@ -63,7 +63,7 @@ out_dir = base_dir / "outputs"
 _isaaclab_demo_root = Path(__file__).resolve().parent.parent
 if str(_isaaclab_demo_root) not in sys.path:
     sys.path.insert(0, str(_isaaclab_demo_root))
-from sim_utils_demo.demo_sim_utils import resolve_docker_paths_in_scene_dict
+from benchmark.sim_env.sim_utils_demo.demo_sim_utils import resolve_docker_paths_in_scene_dict
 
 def glb_to_usd(filename: str) -> str:
     assert filename.endswith(".glb")
