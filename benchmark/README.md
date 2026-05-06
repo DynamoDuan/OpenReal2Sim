@@ -74,7 +74,7 @@ Removed for maintenance: legacy **Q2** (MOKA two-object waypoint), **Q3** (two-f
 1. **Q1** (before grasp): GT from task `grasp_pose` + `camera_info`; distractors: outside object same orientation as ref, inside object rotated, near edge opposite orientation. See `q1_task_helpers.py`.
 2. **SimplePosition** (before Q4): one random relative-position QA.
 3. **Q5** (before Q4): multi-point-on-mask question; see `q5_task_helpers.py`.
-4. **Q6** (placement): same hook as above. Two images shown to VLM are **(t−Δ, t)** separated by **`q6_pair_gap_substeps`** `apply_actions` substeps (default 12), **not** consecutive frames. Interval controlled by **`q6_two_frame_ik_interval`** (default 12); `0` disables. Increase `q6_pair_gap_substeps` for larger motion / clearer question.
+4. **Q6** (placement, opt-in): **`--q6-move`** plus **`--q6-move-frequency N`** (emit every *N* `apply_actions` substeps; default *N*=12 when the flag is set). Two images are **(t−Δ, t)** with Δ = **`--q6-move-gap`** substeps (default 12), not consecutive frames. Same hook as `move_to_ik` in `execute_placement`.
 5. **Q7** (single five-way over full pick-place): frames — pre-grasp, post-lift, **after arriving at goal**, **stable before gripper opens**, **final steady**; no mid-trajectory substeps (avoids empty crops). `q7_temporal_action_order.py`.
 6. **Q8** (“closest to complete”): same five frames as Q7; ground truth **`post_place`**. `q8_nearest_to_completion.py`.
 

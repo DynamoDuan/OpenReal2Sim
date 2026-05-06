@@ -1,5 +1,5 @@
 """
-Q7: Temporal understanding of a pick–place *action sequence*.
+Temporal ordering question: given shuffled frames of a pick-place action, order them chronologically.
 
 Five frames (one per phase), shuffled in a single composite. The VLM must pick which of four
 orderings (A–D) lists the panels in **chronological** order (earliest → latest event).
@@ -12,6 +12,9 @@ Frames (ground-truth time order)::
   5) post_place     — after final static hold at end of placement
 
 One VLM call per successful episode; solved against the true permutation, not PDDL.
+
+Optional ``task_description`` (same natural-language instruction as the placement step,
+e.g. place left/right) is prepended so the model sees **Task:** … before the panel-order question.
 """
 
 from __future__ import annotations
@@ -103,9 +106,10 @@ def _parse_mcq_letter(response: str) -> Optional[str]:
     return None
 
 
-def run_floating_q7_temporal_order(
+def run_temporal_ordering_question(
     pipeline: Any,
     rng: Optional[np.random.Generator] = None,
+    task_description: Optional[str] = None,
 ) -> None:
     if not getattr(pipeline, "temporal_order_vqa_enabled", False):
         return
@@ -137,8 +141,17 @@ def run_floating_q7_temporal_order(
             f"{label}. " + _order_string(list(perm)) + " (earliest to latest, first to last in time)"
         )
 
+    td = (task_description or "").strip()
+    lead = f"**Task:** {td}\n\n" if td else ""
+    action_line = (
+        "A robot performs one pick-and-place to fulfill that instruction."
+        if td
+        else "A robot performs one pick-and-place."
+    )
     task_blurb = (
-        "A robot performs one pick-and-place. The canvas shows FIVE sub-images in one row, "
+        lead
+        + action_line
+        + " The canvas shows FIVE sub-images in one row, "
         "labeled Panel A, B, C, D, E from **left to right** (A is leftmost). "
         "Each sub-image was taken at a **different** time: before grasp, after grasp+lift, "
         "twice in the middle of the motion, and after final placement. "
@@ -158,15 +171,16 @@ def run_floating_q7_temporal_order(
         return
     pred = _parse_mcq_letter(raw) or "?"
     ok = pred == correct_label
-    out_img = pipeline.output_dir / "q7_temporal_order_panels.png"
+    out_img = pipeline.output_dir / "temporal_ordering_panels.png"
     try:
         cv2.imwrite(str(out_img), cv2.cvtColor(composite, cv2.COLOR_RGB2BGR))
     except Exception:
         pass
 
     entry: Dict[str, Any] = {
-        "question_type": "q7_temporal_action_order",
+        "question_type": "temporal_ordering",
         "floating": True,
+        "task_description": td or None,
         "ground_truth_note": "true time order of five stage frames; 4-way MCQ",
         "correct_option": correct_label,
         "chronological_order_panels": _order_string(correct_seq),

@@ -1,6 +1,7 @@
 """
-Q6 (floating): two camera frames at a substep gap (t−Δ, t) during EE motion → "what action".
+Action recognition question: two camera frames at a substep gap (t−Δ, t) during EE motion.
 
+VLM classifies which action (horizontal, vertical, or static) the end-effector is performing.
 Ground truth: geometric heuristic from world-frame EE displacement over that span (not PDDL).
 """
 
@@ -69,7 +70,7 @@ def _parse_letter(response: str) -> Optional[str]:
     return None
 
 
-def run_floating_q6_two_frame_action(
+def run_action_recognition_question(
     pipeline: Any,
     rgb_before: np.ndarray,
     rgb_after: np.ndarray,
@@ -105,7 +106,7 @@ def run_floating_q6_two_frame_action(
     pred = _parse_letter(raw) or "?"
     ok = pred == gt
     entry = {
-        "question_type": "q6_two_frame_action",
+        "question_type": "action_recognition",
         "floating": True,
         "ground_truth_note": "heuristic from EE world delta between frames, not PDDL",
         "move_phase": move_phase,
@@ -126,7 +127,7 @@ def run_floating_q6_two_frame_action(
     )
     out = (
         pipeline.output_dir
-        / f"q6_two_frame_{move_phase}_s{move_substep_index:04d}_g{g:02d}.png"
+        / f"action_recognition_{move_phase}_s{move_substep_index:04d}_g{g:02d}.png"
     )
     try:
         cv2.imwrite(str(out), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))

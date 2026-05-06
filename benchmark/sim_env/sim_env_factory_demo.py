@@ -6,6 +6,7 @@ Isaac Lab-based simulation environment factory.
 from __future__ import annotations
 import copy
 import json
+import os
 import random
 from pathlib import Path
 from typing import Tuple, Optional, List, Dict
@@ -19,7 +20,7 @@ from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.sim.schemas import schemas_cfg
 import isaaclab.sim as sim_utils
-from isaaclab.sensors.camera import CameraCfg
+from isaaclab.sensors.camera import CameraCfg, TiledCameraCfg
 from isaaclab_assets import FRANKA_PANDA_HIGH_PD_CFG
 
 # Manager-based API (terms/configs)
@@ -119,6 +120,8 @@ def _deep_update(dst: dict, src: dict | None) -> dict:
 # --------------------------------------------------------------------------------------
 def create_camera():
     """Return a CameraCfg using the global SceneCtx."""
+    import os
+
     assert _SCENE_CTX is not None, (
         "init_scene_configs/init_scene_from_scene_dict must be called first."
     )
@@ -128,7 +131,10 @@ def create_camera():
     fx, fy, cx, cy = C["fx"], C["fy"], C["cx"], C["cy"]
     cam_orientation = tuple(C["cam_orientation"])
     cam_pos = tuple(C["scene_info"]["move_to"])
-    return CameraCfg(
+    _hist = max(0, int(os.environ.get("OPENREAL2SIM_CAMERA_HISTORY_LENGTH", "0")))
+    use_tiled = int(os.environ.get("OPENREAL2SIM_USE_TILED_CAMERA", "0")) > 0
+    cfg_cls = TiledCameraCfg if use_tiled else CameraCfg
+    return cfg_cls(
         prim_path="{ENV_REGEX_NS}/Camera",
         offset=CameraCfg.OffsetCfg(pos=cam_pos, rot=cam_orientation, convention="ros"),
         data_types=[
@@ -145,6 +151,7 @@ def create_camera():
         ),
         width=width,
         height=height,
+        history_length=_hist if _hist > 0 else 0,
     )
 
 
@@ -504,19 +511,27 @@ def make_env(
     physics_freq: int = 100,
     decimation: int = 1,
     has_collision: bool = True,
+    *,
+    skip_init_scene_from_dict: bool = False,
 ) -> Tuple["ManagerBasedRLEnv", "ManagerBasedRLEnvCfg"]:
     """
     Public entry to construct a ManagerBasedRLEnv from outputs/<key>/simulation/scene.json.
     Returns: (env, env_cfg)
+
+    If ``skip_init_scene_from_dict`` is True, the caller must already have invoked
+    ``init_scene_from_scene_dict(cfgs['scene_cfg'], ...)`` (same ``use_ground_plane`` as
+    ``bg_simplify``). Used so Launcher 1 / Launcher 2 can log an explicit scene-load step.
     """
     from isaaclab.envs import ManagerBasedRLEnv
 
     # Load scene json and initialize global SceneCtx
     scene = cfgs["scene_cfg"]
-    init_scene_from_scene_dict(
-        scene,
-        cfgs=cfgs,
-        use_ground_plane=bg_simplify)
+    if not skip_init_scene_from_dict:
+        init_scene_from_scene_dict(
+            scene,
+            cfgs=cfgs,
+            use_ground_plane=bg_simplify,
+        )
 
     # Build scene & env cfg
     SceneCfg = build_tabletop_scene_cfg(has_collision=has_collision)
@@ -527,6 +542,16 @@ def make_env(
     env_cfg.sim.dt = 1 / physics_freq
     env_cfg.sim.render_interval = decimation
     env_cfg.decimation = decimation
+    # Multi-env + per-env RTX cameras: lazy_sensor_update skips forced sensor refreshes and
+    # clone tiles can stick on grid/empty buffers until a lucky .data touch; match Launcher 2 Q9 B=4.
+    if int(num_envs) > 1:
+        env_cfg.scene.lazy_sensor_update = False
+        # replicate_physics=True shares instanced USD across clones; RTX/Replicator often yields
+        # grid-only or duplicate RGB across env rows for per-env Pinhole cameras. Use independent
+        # prim copies when B>1 (slower load, correct tiles). Opt back in with OPENREAL2SIM_FORCE_REPLICATE_PHYSICS=1.
+        flag = os.environ.get("OPENREAL2SIM_FORCE_REPLICATE_PHYSICS", "").strip().lower()
+        if flag not in ("1", "true", "yes"):
+            env_cfg.scene.replicate_physics = False
     env = ManagerBasedRLEnv(cfg=env_cfg)
     return env, env_cfg
 

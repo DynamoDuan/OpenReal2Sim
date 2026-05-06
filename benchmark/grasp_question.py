@@ -1,7 +1,7 @@
 """
-Q1 grasp multiple-choice: GT from task.json + three structured distractors.
+Grasp selection question: VLM multiple-choice over candidate grasp poses.
 
-Distractors (per user spec):
+Ground truth comes from task.json; three structured distractors are generated:
 1) Off-object but same approach direction as GT
 2) On-object with approach angle rotated (wrong)
 3) Near object edge with approach opposite to GT
@@ -242,7 +242,7 @@ def object_name_from_task_config(task_key: str, task_config: Dict[str, Any]) -> 
     return "object"
 
 
-def run_floating_q1_before_grasp(
+def run_grasp_question(
     pipeline: Any,
     task_config: Dict[str, Any],
     key: str,
@@ -293,16 +293,16 @@ def run_floating_q1_before_grasp(
     ]
     oname = object_name_from_task_config(key, task_config)
     qtext = f"Which grasp pose should the robot use to pick up the {oname}?"
-    res = pipeline.ask_q1_grasp_selection(pipeline_cands, question_text=qtext)
+    res = pipeline.ask_grasp_question(pipeline_cands, question_text=qtext)
     correct = next(c for c in shuffled if c["is_correct"])
     is_ok = res.get("selected_label") == correct["label"]
     if pipeline.question_history:
         pipeline.question_history[-1].update(
             {
                 "floating": True,
-                "q1_ground_truth_label": correct["label"],
-                "q1_vlm_matches_gt": is_ok,
-                "q1_internal_order": shuffled,
+                "ground_truth_label": correct["label"],
+                "vlm_matches_gt": is_ok,
+                "internal_order": shuffled,
             }
         )
     print(

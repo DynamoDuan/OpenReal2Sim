@@ -1,9 +1,11 @@
 """
-Q8: Process understanding — "given five views (A–E), which is closest to completion?"
+Completion proximity question: "given five views (A–E), which is closest to task completion?"
 
-Five snapshots match Q7: pre-grasp, post-lift, two mid-placement stages, post-place.
+Five snapshots cover pre-grasp, post-lift, two mid-placement stages, and post-place.
 They are shuffled and labeled A–E. Ground truth: the panel that shows **post_place**
 (chronologically last), i.e. closest to the completed task. Single letter answer, not PDDL.
+
+Optional ``task_description`` (same placement instruction as the main task) is prepended.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-# Same slots and time order as ``q7_temporal_action_order.SLOT_NAMES``
+# Same slots and time order as ``temporal_ordering_question.SLOT_NAMES``
 SLOT_NAMES: List[str] = [
     "pre_grasp",
     "post_lift",
@@ -81,9 +83,10 @@ def build_five_panel_composite(
     return composite, correct_letter
 
 
-def run_floating_q8_nearest_to_completion(
+def run_completion_proximity_question(
     pipeline: Any,
     rng: Optional[np.random.Generator] = None,
+    task_description: Optional[str] = None,
 ) -> None:
     if not getattr(pipeline, "nearest_completion_vqa_enabled", False):
         return
@@ -97,13 +100,19 @@ def run_floating_q8_nearest_to_completion(
     frames = {k: t[k] for k in SLOT_NAMES}
     composite, gt_letter = build_five_panel_composite(frames, rng)
 
+    td = (task_description or "").strip()
+    task_head = f"**Task:** {td}\n\n" if td else ""
+
     desc_block = "; ".join(
         f"({i + 1}) {SLOT_DESCRIPTIONS[i]}" for i in range(5)
     )
     prompt = (
-        "**Process (multiple choice).** You see **five** camera images in one row, labeled "
+        task_head
+        + "**Process (multiple choice).** You see **five** camera images in one row, labeled "
         "**Panel A through E** from left to right. They are all from a **single** pick-and-place "
-        "episode, but the **time order is shuffled**. The stages in real time are: "
+        "episode"
+        + (" for the task above" if td else "")
+        + ", but the **time order is shuffled**. The stages in real time are: "
         f"{desc_block}.\n\n"
         "**Question:** which single panel (A, B, C, D, or E) shows the state that is "
         "**closest to full task completion** (i.e. nearest the **end** of the process)?\n\n"
@@ -116,15 +125,16 @@ def run_floating_q8_nearest_to_completion(
         return
     pred = _parse_a_to_e(raw) or "?"
     ok = pred == gt_letter
-    out = pipeline.output_dir / "q8_nearest_to_completion_panels.png"
+    out = pipeline.output_dir / "completion_proximity_panels.png"
     try:
         cv2.imwrite(str(out), cv2.cvtColor(composite, cv2.COLOR_RGB2BGR))
     except Exception:
         pass
 
     entry: Dict[str, Any] = {
-        "question_type": "q8_nearest_to_completion",
+        "question_type": "completion_proximity",
         "floating": True,
+        "task_description": td or None,
         "ground_truth_note": "panel = post_place (latest) among 5; shuffled A–E; includes mid-action",
         "correct_letter": gt_letter,
         "pred_letter": pred,

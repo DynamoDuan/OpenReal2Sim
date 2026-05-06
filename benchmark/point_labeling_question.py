@@ -1,7 +1,7 @@
 """
-Q5: which labeled points lie on the manipulated object mask (multi-label VLM question).
+Point labeling question: which labeled points lie on the manipulated object mask.
 
-Used from ``run_benchmark`` (floating Q5 pass).
+Multi-label VLM question used as a floating pass during ``run_benchmark``.
 """
 
 from __future__ import annotations
@@ -138,7 +138,7 @@ def parse_q5_multi_labels(response: str, valid_labels: Sequence[str]) -> List[st
     return picked
 
 
-def run_floating_q5_mask_points(
+def run_point_labeling_question(
     pipeline: Any,
     task_config: Dict[str, Any],
     key: str,
@@ -152,7 +152,7 @@ def run_floating_q5_mask_points(
     Uses current ``pipeline.get_camera_data()`` (same moment as the rest of the pick-place
     flow — typically the post-grasp view).
     """
-    from benchmark.q1_task_helpers import object_name_from_task_config
+    from benchmark.grasp_question import object_name_from_task_config
 
     cam = pipeline.get_camera_data()
     rgb = cam.get("rgb")
@@ -199,12 +199,12 @@ def run_floating_q5_mask_points(
     out_dir = Path(pipeline.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
-        cv2.imwrite(str(out_dir / "q5_floating_annotated.png"), cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR))
+        cv2.imwrite(str(out_dir / "point_labeling_annotated.png"), cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR))
     except Exception:
         pass
 
     entry: Dict[str, Any] = {
-        "question_type": "q5_point_on_object",
+        "question_type": "point_labeling",
         "floating": True,
         "ground_truth_note": "segmentation mask, not PDDL",
         "question": question,

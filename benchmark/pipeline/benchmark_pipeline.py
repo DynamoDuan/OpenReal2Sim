@@ -10,10 +10,10 @@ Usage:
     pipeline.reset()
 
     # Ask questions as needed
-    q1_answer = pipeline.ask_q1_grasp_selection(candidates)  # optional / floating
-    # Main line: two-round pick-place (ask_q4_waypoint + execute_placement)
-    q4_answer = pipeline.ask_q4_waypoint("Place to the right")
-    pipeline.execute_placement(q4_answer)
+    grasp_answer = pipeline.ask_grasp_question(candidates)  # optional / floating
+    # Main line: two-round pick-place (ask_placement_question + execute_placement)
+    placement_answer = pipeline.ask_placement_question("Place to the right")
+    pipeline.execute_placement(placement_answer)
 """
 
 from __future__ import annotations
@@ -48,8 +48,8 @@ class BenchmarkPipeline:
 
     Provides:
     - Core manipulation capabilities (grasp, lift, move)
-    - VLM: Q1 grasp MC; main two-round pick-place (``ask_q4_waypoint`` + placement)
-    - Removed legacy Q2 (MOKA) and Q3 (two-frame joint ID) to shrink the API surface
+    - VLM: grasp MCQ (``ask_grasp_question``); main two-round pick-place
+      (``ask_placement_question`` + ``execute_placement``)
     - Data capture (RGB, depth, segmentation)
     - VLM communication
     """
@@ -118,251 +118,25 @@ class BenchmarkPipeline:
         self.placement_debug_points = None  # Latest placement points for video overlays
         self.transform_suspect = False  # Set true when world<->camera self-check fails
 
-        # Disable all marker visualizations by default.
-        self.waypoint_markers = None
+        # Action recognition: two-frame VQA during placement ``move_to_ik`` substeps.
+        # ``action_recognition_flag`` and ``action_recognition_frequency > 0`` enable emission;
+        # ``action_recognition_gap_substeps`` is the deque span between the two images.
+        self.action_recognition_flag: bool = False
+        self.action_recognition_frequency: int = 0
+        self.action_recognition_gap_substeps: int = 12
 
-        # Floating Q6: two camera frames at a temporal gap (see execute_placement)
-        self.q6_two_frame_action_enabled = True
-        # Q6: how often to ask (every N move substeps, after ``apply_actions``; 0 = off)
-        self.q6_two_frame_ik_interval = 12
-        # Q6: frame pair = (t - gap, t) in substep count — not two adjacent timesteps
-        self.q6_pair_gap_substeps = 12
-
-        # Q7: one 4-way MCQ / episode on temporal order of five stage frames
+        # Temporal ordering: one 4-way MCQ / episode on temporal order of five stage frames
         self.temporal_order_vqa_enabled = True
         self.temporal_order_frames: Dict[str, np.ndarray] = {}
 
-        # Q8: three panels (pre, lift, place) shuffled; which is "closest to completion" (≈ last in time)
+        # Completion proximity: five panels (pre, lift, two mid, post-place) shuffled; which is closest to done?
         self.nearest_completion_vqa_enabled = True
 
+        # Forward dynamics: inline VQA when ``forward_dynamics_flag`` is set (CLI ``--forward-dynamics``).
+        self.forward_dynamics_flag: bool = False
+        self.forward_dynamics_task_description: str = ""
+
         print(f"[BenchmarkPipeline] Initialized with VLM server at {vlm_url}")
-
-    def _setup_waypoint_markers(self):
-        """Setup markers for visualizing waypoints."""
-        # Import at runtime when simulation is running
-        from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
-        import isaaclab.sim as sim_utils
-
-        marker_cfg = VisualizationMarkersCfg(
-            prim_path="/Visuals/WaypointMarkers",
-            markers={
-                "target": sim_utils.SphereCfg(
-                    radius=0.08,  # Larger for visibility
-                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 0.0, 0.0)),  # Red
-                ),
-                "approach": sim_utils.SphereCfg(
-                    radius=0.06,
-                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 0.5, 0.0)),  # Orange
-                ),
-                "post": sim_utils.SphereCfg(
-                    radius=0.06,
-                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.0, 1.0, 0.0)),  # Green
-                ),
-                "function": sim_utils.ConeCfg(
-                    radius=0.04,
-                    height=0.10,
-                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.0, 0.0, 1.0)),  # Blue
-                ),
-            },
-        )
-        self.waypoint_markers = VisualizationMarkers(marker_cfg)
-
-    def _visualize_waypoints(self, target_point, approach_point=None, post_point=None, function_point=None, debug_points=None):
-        """Visualize waypoints with markers and save an image."""
-        print(f"[DEBUG] _visualize_waypoints called with:")
-        print(f"  target_point: {target_point}")
-        print(f"  post_point: {post_point}")
-        print(f"  function_point: {function_point}")
-
-        marker_positions = []
-        marker_orientations = []
-        marker_indices = []
-
-        # Target point (Red sphere)
-        marker_positions.append(target_point)
-        marker_orientations.append([0, 0, 0, 1])  # Identity quaternion
-        marker_indices.append(0)  # "target" marker
-
-        # Post waypoint (Green sphere)
-        if post_point is not None:
-            marker_positions.append(post_point)
-            marker_orientations.append([0, 0, 0, 1])
-            marker_indices.append(2)  # "post" marker
-
-        # Function point (Blue cone) - if available
-        if function_point is not None:
-            marker_positions.append(function_point)
-            # Point cone down - use torch tensors with float dtype
-            from isaaclab.utils.math import quat_from_angle_axis
-            cone_quat = quat_from_angle_axis(
-                torch.tensor(np.pi, dtype=torch.float32, device=self.sim.device),
-                torch.tensor([1, 0, 0], dtype=torch.float32, device=self.sim.device)
-            )
-            marker_orientations.append(cone_quat)
-            marker_indices.append(3)  # "function" marker
-
-        print(f"[DEBUG] Total markers to visualize: {len(marker_positions)}")
-
-        # Check camera position
-        camera_pos = self.camera.data.pos_w[0].cpu().numpy()
-        camera_quat = self.camera.data.quat_w_world[0].cpu().numpy()
-        print(f"[DEBUG] Camera position: {camera_pos}")
-        print(f"[DEBUG] Camera quaternion: {camera_quat}")
-
-        # Convert to torch tensors
-        positions = torch.tensor(marker_positions, dtype=torch.float32, device=self.sim.device)
-        orientations = torch.tensor(marker_orientations, dtype=torch.float32, device=self.sim.device)
-        indices = torch.tensor(marker_indices, dtype=torch.long, device=self.sim.device)
-
-        # Visualize 3D markers in scene
-        self.waypoint_markers.visualize(positions, orientations, marker_indices=indices)
-
-        # Step simulation to ensure markers are rendered
-        for _ in range(20):  # More steps for rendering
-            self.sim.step()
-
-        # Render a frame to update camera
-        self.sim.render()
-
-        # Save image with 2D marker overlays (also contains 3D markers)
-        self._save_scene_with_markers("waypoint_markers.png",
-            target_point=target_point,
-            approach_point=None,
-            post_point=post_point,
-            function_point=function_point,
-            debug_points=debug_points
-        )
-
-        # Also save raw camera view without 2D overlays (just 3D markers)
-        rgb_raw = self.camera.data.output["rgb"][0].cpu().numpy()
-        if rgb_raw.dtype == np.float32 or rgb_raw.dtype == np.float64:
-            rgb_raw = np.clip(rgb_raw, 0, 1)
-            rgb_raw = (rgb_raw * 255).astype(np.uint8)
-        from PIL import Image
-        Image.fromarray(rgb_raw).save(str(self.output_dir / "waypoint_markers_3d_only.png"))
-        print(f"[DEBUG] Saved 3D markers only to {self.output_dir / 'waypoint_markers_3d_only.png'}")
-
-    def _save_scene_with_markers(self, filename: str, target_point=None, approach_point=None, post_point=None, function_point=None, debug_points=None):
-        """Save current camera view as an image with 2D marker overlays."""
-        # Get RGB from camera
-        rgb = self.camera.data.output["rgb"][0].cpu().numpy()
-
-        # Convert if needed
-        if rgb.dtype == np.float32 or rgb.dtype == np.float64:
-            rgb = np.clip(rgb, 0, 1)
-            rgb = (rgb * 255).astype(np.uint8)
-        if len(rgb.shape) == 2:
-            rgb = np.stack([rgb] * 3, axis=-1)
-        elif rgb.shape[-1] == 4:
-            rgb = rgb[:, :, :3]
-
-        # Add 2D marker overlays - THICKER AND MORE VISIBLE
-        import cv2
-        img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-
-        # Get camera intrinsics for projection
-        fx = self.camera.data.intrinsic_matrices[0, 0, 0].item()
-        fy = self.camera.data.intrinsic_matrices[0, 1, 1].item()
-        cx = self.camera.data.intrinsic_matrices[0, 0, 2].item()
-        cy = self.camera.data.intrinsic_matrices[0, 1, 2].item()
-
-        def project_point(point_3d):
-            """Project 3D point to 2D pixel coordinates."""
-            try:
-                if point_3d is None:
-                    return (None, None), None
-                point_arr = np.array(point_3d)
-                # Transform to camera frame
-                point_cam = self._world_to_camera(point_arr)
-                # Project to 2D
-                # In OpenGL convention, camera looks down -Z, so negative Z means point is in front
-                if len(point_cam) >= 3 and point_cam[2] < -0.01:  # Point is in front of camera (negative Z)
-                    # Use absolute value of Z for projection
-                    z_abs = abs(point_cam[2])
-                    u = int(point_cam[0] * fx / z_abs + cx)
-                    # OpenGL camera has +Y up; image v increases downward.
-                    v = int(cy - point_cam[1] * fy / z_abs)
-                    return (u, v), z_abs
-                return (None, None), None
-            except Exception as e:
-                print(f"[DEBUG] Projection error for {point_3d}: {e}")
-                import traceback
-                traceback.print_exc()
-                return (None, None), None
-
-        # Draw markers - MUCH LARGER AND MORE VISIBLE
-        h, w = rgb.shape[:2]
-        marker_info = [
-            (target_point, (0, 0, 255), "TARGET", 40),      # Red - very large
-            (post_point, (0, 255, 0), "POST", 35),            # Green
-            (function_point, (255, 0, 0), "FUNCTION", 30),        # Blue (BGR format)
-        ]
-        if debug_points:
-            # Smaller debug markers for intermediate transforms.
-            extra_specs = [
-                ("target_world_raw", (180, 180, 180), "T_RAW", 14),
-                ("target_world_aligned", (0, 0, 255), "T_ALIGN", 14),
-                ("function_world_raw", (255, 80, 80), "F_RAW", 14),
-                ("function_world_used", (255, 0, 0), "F_USED", 14),
-                ("ee_world_current", (0, 255, 255), "EE_CUR", 14),
-                ("gripper_target_world", (0, 165, 255), "EE_TGT", 14),
-                ("post_gripper_target_world", (0, 255, 0), "EE_POST", 14),
-            ]
-            for key, color, label, radius in extra_specs:
-                pt = debug_points.get(key)
-                if pt is not None:
-                    marker_info.append((pt, color, label, radius))
-
-        print(f"[DEBUG] Image size: {w}x{h}, fx={fx:.1f}, fy={fy:.1f}, cx={cx:.1f}, cy={cy:.1f}")
-
-        # Test round-trip: VLM pixel -> 3D -> back to pixel
-        test_pixel = np.array([543, 262])
-        test_depth = 0.685
-        test_cam = self._deproject_pixel_to_3d(test_pixel, test_depth)
-        test_world = self._camera_to_world(test_cam)
-        test_back_cam = self._world_to_camera(test_world)
-        print(f"[DEBUG] Round-trip test: pixel={test_pixel} -> cam={test_cam} -> world={test_world} -> cam_back={test_back_cam}")
-
-        for point_3d, color, label, radius in marker_info:
-            if point_3d is not None:
-                (u, v), depth = project_point(np.array(point_3d))
-                print(f"[DEBUG] {label}: 3D={point_3d[:3]} -> 2D=({u}, {v}), depth={depth}")
-                if (u, v) != (None, None) and 0 <= u < w and 0 <= v < h:
-                    # Draw filled circle
-                    cv2.circle(img, (u, v), radius, color, -1)
-                    # Draw thick white outline
-                    cv2.circle(img, (u, v), radius + 4, (255, 255, 255), 4)
-                    # Draw label with large text
-                    font_scale = 1.2
-                    text_thickness = 3
-                    (text_w, text_h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_thickness)
-                    cv2.putText(img, label, (u - text_w // 2, v - radius - 10), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), text_thickness + 1)
-                    cv2.putText(img, label, (u - text_w // 2, v - radius - 10), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, text_thickness)
-                    print(f"[DEBUG] Drew {label} marker at ({u}, {v}) with radius {radius}")
-                else:
-                    print(f"[DEBUG] {label} marker out of bounds or failed projection")
-
-        # Add legend
-        legend_y = 30
-        cv2.putText(img, "Waypoint Markers:", (10, legend_y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        legend_items = [
-            ("Red circle: Target (placement)", (0, 0, 255)),
-            ("Orange circle: Approach (above)", (0, 165, 255)),
-            ("Green circle: Post (exit)", (0, 255, 0)),
-            ("Blue circle: Function point", (255, 0, 0)),
-        ]
-        for text, color in legend_items:
-            legend_y += 25
-            cv2.putText(img, text, (10, legend_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-
-        # Convert back to RGB
-        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-
-        # Save
-        from PIL import Image
-        img_path = self.output_dir / filename
-        Image.fromarray(img_rgb).save(str(img_path))
-        print(f"[DEBUG] Saved scene with 2D markers to {img_path}")
 
     def _save_placement_debug_points(self, debug_points: dict) -> None:
         """Persist intermediate placement coordinates for debugging transforms."""
@@ -538,16 +312,20 @@ class BenchmarkPipeline:
         """Get current object pose (position only) using center of mass."""
         return self.object_prim.data.root_com_pos_w[0, :3].cpu().numpy().copy()
 
-    def get_camera_data(self) -> Dict[str, np.ndarray]:
+    def get_camera_data(self, env_id: int = 0) -> Dict[str, np.ndarray]:
         """
         Get camera data (RGB, depth, segmentation).
+
+        Args:
+            env_id: Vectorized env index (default ``0`` = host / primary camera).
 
         Returns:
             Dict with 'rgb', 'depth', 'segmask'
         """
-        rgb = self.camera.data.output["rgb"][0].cpu().numpy()
+        e = int(env_id)
+        rgb = self.camera.data.output["rgb"][e].cpu().numpy()
         # Use z-depth (distance to image plane) for pinhole deprojection consistency.
-        depth = self.camera.data.output["distance_to_image_plane"][0].cpu().numpy()
+        depth = self.camera.data.output["distance_to_image_plane"][e].cpu().numpy()
 
         # Convert RGB if needed
         if rgb.dtype == np.float32 or rgb.dtype == np.float64:
@@ -568,29 +346,67 @@ class BenchmarkPipeline:
         # Try different possible keys
         for seg_key in ["instance_id_segmentation_fast", "segmask", "instance_segmentation"]:
             if seg_key in self.camera.data.output:
-                segmask_raw = self.camera.data.output[seg_key][0].cpu().numpy()
+                segmask_raw = self.camera.data.output[seg_key][e].cpu().numpy()
                 segmask_2d = segmask_raw.squeeze() if segmask_raw.ndim == 3 else segmask_raw
 
-                # Get object instance ID from camera info
+                # Get object instance ID from camera info (must index **this** env when B>1).
                 obj_id = None
-                if hasattr(self.camera, 'data') and hasattr(self.camera.data, 'info') and self.camera.data.info is not None:
-                    info_list = self.camera.data.info if isinstance(self.camera.data.info, list) else list(self.camera.data.info.values())
-                    for env_info in info_list:
-                        if seg_key in env_info and 'idToLabels' in env_info[seg_key]:
-                            id_to_labels = env_info[seg_key]['idToLabels']
-                            for id_val, label_info in id_to_labels.items():
-                                label = label_info.get('label', 'unknown') if isinstance(label_info, dict) else str(label_info)
-                                # Find the object (not robot, not background)
-                                if 'object_00' in label or 'Object' in label:
-                                    obj_id = id_val
-                                    break
+                if hasattr(self.camera, "data") and getattr(self.camera.data, "info", None) is not None:
+                    info = self.camera.data.info
+                    env_info = None
+                    if isinstance(info, (list, tuple)) and len(info) > e:
+                        env_info = info[e]
+                    elif isinstance(info, dict):
+                        env_info = info.get(e, info.get(int(e), info.get(0)))
+                    if (
+                        env_info is not None
+                        and seg_key in env_info
+                        and "idToLabels" in env_info[seg_key]
+                    ):
+                        id_to_labels = env_info[seg_key]["idToLabels"]
+                        for id_val, label_info in id_to_labels.items():
+                            label = (
+                                label_info.get("label", "unknown")
+                                if isinstance(label_info, dict)
+                                else str(label_info)
+                            )
+                            low = str(label).lower()
+                            if (
+                                ("object_00" in low or "object" in low)
+                                and "robot" not in low
+                                and "background" not in low
+                            ):
+                                obj_id = id_val
+                                break
 
                 # Use the object ID we found
+                segmask = np.zeros((segmask_2d.shape[0], segmask_2d.shape[1]), dtype=np.uint8)
                 if obj_id is not None:
                     segmask = (segmask_2d == obj_id).astype(np.uint8)
-                else:
-                    print(f"[WARNING] Object ID not found in segmentation!")
-                    segmask = np.zeros((segmask_2d.shape[0], segmask_2d.shape[1]), dtype=np.uint8)
+                    if int(np.count_nonzero(segmask)) == 0:
+                        # id/dtype mismatch across numpy vs USD (e.g. str vs int keys)
+                        try:
+                            oid = int(obj_id)
+                        except (TypeError, ValueError):
+                            oid = obj_id
+                        segmask = (segmask_2d == oid).astype(np.uint8)
+                if int(np.count_nonzero(segmask)) == 0:
+                    # Heuristic: largest non-zero instance id region (same idea as ``test_q1_generator``).
+                    uniq, counts = np.unique(segmask_2d, return_counts=True)
+                    best_c = -1
+                    best_u = None
+                    for u, c in zip(uniq, counts):
+                        if int(u) == 0:
+                            continue
+                        if int(c) > best_c:
+                            best_c = int(c)
+                            best_u = u
+                    if best_u is not None:
+                        segmask = (segmask_2d == best_u).astype(np.uint8)
+                        obj_id = best_u
+                    else:
+                        print(f"[WARNING] Object ID not found in segmentation (env_id={e})!")
+                        segmask = np.zeros((segmask_2d.shape[0], segmask_2d.shape[1]), dtype=np.uint8)
                 break
         else:
             # Create dummy mask
@@ -1096,18 +912,18 @@ class BenchmarkPipeline:
             f"(degenerate or flat); slot left unset so Q7 can skip."
         )
 
-    def _make_q6_post_move_substep_hook(self, move_phase: str):
+    def _make_action_recognition_substep_hook(self, move_phase: str):
         """
-        Build a callback for ``manip.set_post_apply_actions_hook`` (not tied to ``move_to``):
-        after each ``apply_actions``, every ``q6_two_frame_ik_interval`` substeps, VLM Q6
-        on a (t-gap, t) image pair (``q6_pair_gap_substeps``), not on adjacent substeps.
+        Build a callback for ``manip.set_post_apply_actions_hook`` during placement ``move_to``:
+        after each ``apply_actions``, buffer RGB+EE; every ``action_recognition_frequency`` substeps
+        (when flag set and frequency > 0), send the (t−gap, t) pair to the action recognition VLM.
         """
-        if not self.q6_two_frame_action_enabled or int(self.q6_two_frame_ik_interval or 0) <= 0:
+        if not (bool(self.action_recognition_flag) and int(self.action_recognition_frequency) > 0):
             return None
-        from benchmark.q6_two_frame_action import run_floating_q6_two_frame_action
+        from benchmark.action_recognition_question import run_action_recognition_question
 
-        every = int(self.q6_two_frame_ik_interval)
-        gap = max(1, int(self.q6_pair_gap_substeps or 1))
+        every = int(self.action_recognition_frequency)
+        gap = max(1, int(self.action_recognition_gap_substeps or 1))
         buf: deque = deque(maxlen=gap + 1)
 
         def _hook(step_idx: int) -> None:
@@ -1122,7 +938,7 @@ class BenchmarkPipeline:
                 ):
                     (rgb_b, ee_b) = buf[0]
                     (rgb_a, ee_a) = buf[-1]
-                    run_floating_q6_two_frame_action(
+                    run_action_recognition_question(
                         self,
                         rgb_b,
                         rgb_a,
@@ -1139,7 +955,7 @@ class BenchmarkPipeline:
 
     # ============ Question Methods ============
 
-    def ask_q1_grasp_selection(
+    def ask_grasp_question(
         self,
         candidates: List[Dict],
         question_text: str = "Which grasp pose should the robot use?"
@@ -1196,7 +1012,7 @@ Candidates:"""
                 selected_idx = 0
 
         result = {
-            "question_type": "q1_grasp_selection",
+            "question_type": "grasp_selection",
             "selected_idx": selected_idx,
             "selected_label": labels[selected_idx],
             "raw_response": response,
@@ -1207,11 +1023,11 @@ Candidates:"""
         print(f"  → Selected: {result['selected_label']} (candidate #{selected_idx})")
 
         # Save annotated image
-        self._save_image(annotated, f"q1_grasp_selection_{self.current_step}")
+        self._save_image(annotated, f"grasp_selection_{self.current_step}")
 
         return result
 
-    def ask_q4_waypoint(
+    def ask_placement_question(
         self,
         task_description: str = "Place the object to the right",
         num_candidates: int = 8,
@@ -1255,7 +1071,7 @@ Which tile should the object be placed in? Return just the tile label like "c3".
         target_tile = self._extract_tile_from_response(response1)
 
         print(f"  → Round 1: Selected target_tile = {target_tile}")
-        self._save_image(annotated_grid, f"q4_round1_{self.current_step}")
+        self._save_image(annotated_grid, f"placement_round1_{self.current_step}")
 
         # ============ Sample candidates in target_tile ============
         candidates_in_tile = self._sample_candidates_in_tile(
@@ -1337,7 +1153,7 @@ Return your answer as JSON:
         y, x, d = candidates_in_tile[target_keypoint_idx]
 
         result = {
-            "question_type": "q4_waypoint_two_round",
+            "question_type": "placement",
             "target_tile": target_tile,
             "target_keypoint_idx": target_keypoint_idx,
             "target_keypoint_2d": [int(x), int(y)],
@@ -1363,8 +1179,8 @@ Return your answer as JSON:
         # Store for execute_placement
         self._last_waypoint_answer = result
 
-        self._save_image(rgb, f"q4_camera_{self.current_step}")
-        self._save_image(annotated_candidates, f"q4_round2_{self.current_step}")
+        self._save_image(rgb, f"placement_camera_{self.current_step}")
+        self._save_image(annotated_candidates, f"placement_round2_{self.current_step}")
 
         return result
 
@@ -1642,7 +1458,7 @@ Return your answer as JSON:
             5. Move to post_contact_waypoint (sampled from post_contact_tile)
 
         Args:
-            waypoint_answer: Result from ask_q4_waypoint with keys:
+            waypoint_answer: Result from ask_placement_question with keys:
                 - target_keypoint_2d: [x, y] pixel coordinates
                 - target_keypoint_depth: depth value
                 - pre_contact_tile: tile to approach from
@@ -1653,6 +1469,7 @@ Return your answer as JSON:
         """
         print("[BenchmarkPipeline] Executing placement with two-round waypoints...")
 
+        video_saved = False
         try:
             if self.manip is None:
                 print("  [ERROR] No manip object provided")
@@ -1687,13 +1504,13 @@ Return your answer as JSON:
             except Exception:
                 hold_ok = False
             print(f"  [INFO] Pre-place hold check: dist={hold_dist:.4f}m, hold_ok={hold_ok}")
-            # The COM-distance heuristic can be too strict for elongated objects where
-            # COM is naturally far from the grasping contact. Keep a hard-stop only
-            # when the object appears dropped near table height.
-            if (not hold_ok) and hold_dist > 0.18:
-                if obj_now[2] < 0.11:
+            # Elongated / offset-COM grasps: COM can sit far from the EE and still be held.
+            # Only hard-abort when the object is **clearly** on/near the table (very low COM z)
+            # **and** the EE–COM gap is large.
+            if (not hold_ok) and hold_dist > 0.24:
+                if obj_now[2] < 0.055:
                     print(
-                        "  [ERROR] Object likely dropped (low z + far COM distance); "
+                        "  [ERROR] Object likely dropped (COM very low + far from EE); "
                         "aborting placement."
                     )
                     return False
@@ -1960,12 +1777,15 @@ Return your answer as JSON:
                 gripper_open: bool = False,
                 wait_steps: int = 30,
             ) -> bool:
+                b_pose = int(root_state.shape[0])
                 goal_t = torch.from_numpy(goal_world.astype(np.float32)).unsqueeze(0).to(device)
+                goal_t_b = goal_t.expand(b_pose, -1)
+                ee_quat_b = ee_quat_current.expand(b_pose, -1).contiguous()
                 p_b, q_b = subtract_frame_transforms(
-                    root_state[:, :3], root_state[:, 3:7], goal_t, ee_quat_current
+                    root_state[:, :3], root_state[:, 3:7], goal_t_b, ee_quat_b
                 )
                 print(f"  [MOVE] {tag}: {goal_world[:3]}")
-                q6_hook = self._make_q6_post_move_substep_hook(tag)
+                q6_hook = self._make_action_recognition_substep_hook(tag)
                 if q6_hook is not None:
                     self.manip.set_post_apply_actions_hook(q6_hook, reset_index=True)
                 try:
@@ -1983,7 +1803,28 @@ Return your answer as JSON:
             # Stage A: approach above target first to improve MP success.
             approach = gripper_target.copy()
             approach[2] = max(float(ee_pos[2]), float(gripper_target[2] + 0.12))
-            if not _move_world(approach, "approach"):
+
+            _q9_hook_active = False
+            if bool(self.forward_dynamics_flag):
+                from benchmark.forward_dynamics_question import make_forward_dynamics_approach_hook
+                self.manip.set_mid_move_to_ik_hook(
+                    make_forward_dynamics_approach_hook(
+                        self,
+                        self.forward_dynamics_task_description or "",
+                        n_fires=5,
+                        ik_steps_est=150,
+                        ee_dist_threshold=0.40,
+                    )
+                )
+                _q9_hook_active = True
+
+            try:
+                _approach_ok = _move_world(approach, "approach")
+            finally:
+                if _q9_hook_active:
+                    self.manip.clear_mid_move_to_ik_hook()
+
+            if not _approach_ok:
                 print("  [ERROR] Move-to-approach failed; aborting placement.")
                 return False
 
@@ -2053,6 +1894,7 @@ Return your answer as JSON:
 
             # Save video
             self.save_execution_video("placement")
+            video_saved = True
 
             return True
 
@@ -2063,8 +1905,19 @@ Return your answer as JSON:
 
             # Still try to save video even on failure
             self.save_execution_video("placement_failed")
+            video_saved = True
 
             return False
+        finally:
+            # Early returns inside ``try`` skip explicit saves — still dump whatever RGB
+            # was recorded (e.g. pre-place abort) so benchmarks always get an MP4 artifact.
+            if not video_saved and self.manip is not None:
+                rgb_frames = self.manip.save_dict.get("rgb", [])
+                if len(rgb_frames) > 0:
+                    try:
+                        self.save_execution_video("placement_aborted")
+                    except Exception:  # noqa: BLE001
+                        pass
 
     # ============ VLM Communication ============
 

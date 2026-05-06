@@ -114,7 +114,7 @@ class BaseSimulator:
       self.sim, self.scene, self.sim_dt
       self.robot, self.object_prim, self.background_prim
       self.teleop_interface, self.sim_state_machine
-      self.diff_ik_cfg, self.diff_ik_controller
+      self.diff_ik_cfg, self.diff_ik_controller, self.diff_ik_controller_overlay
       self.ee_goals, self.current_goal_idx, self.ik_commands
       self.robot_entity_cfg, self.robot_gripper_cfg
       self.gripper_open_tensor, self.gripper_close_tensor
@@ -245,6 +245,11 @@ class BaseSimulator:
         self.diff_ik_controller = DifferentialIKController(
             self.diff_ik_cfg, num_envs=self.num_envs, device=sim.device
         )
+        # Second controller for nested Cartesian motions (e.g. Q9) so ``reset``/``compute`` on the
+        # overlay path never clobbers in-flight state of the primary ``diff_ik_controller``.
+        self.diff_ik_controller_overlay = DifferentialIKController(
+            self.diff_ik_cfg, num_envs=self.num_envs, device=sim.device
+        )
 
         # robot: joints / gripper / jacobian indices
         self.robot_entity_cfg = SceneEntityCfg(
@@ -323,6 +328,12 @@ class BaseSimulator:
         # Registered via ``set_post_apply_actions_hook`` (e.g. benchmark Q6); not tied to ``move_to``.
         self._post_apply_actions_hook: Optional[Callable[[int], None]] = None
         self._post_apply_move_step_idx: int = 0
+
+        # Optional: invoked after each IK ``apply_actions`` inside ``move_to_ik`` / ``move_to_ik_overlay``
+        # so work like Q9 can run **mid-trajectory** without touching the primary IK controller state.
+        self._mid_move_to_ik_hook: Optional[
+            Callable[["BaseSimulator", int, torch.Tensor, torch.Tensor, bool], None]
+        ] = None
 
     @timed("BaseSimulator._update_object_prim")
     def _update_object_prim(self):
@@ -759,16 +770,22 @@ class BaseSimulator:
              return joint_pos, torch.zeros(B, dtype=torch.bool, device=self.sim.device)
         T = BT7.shape[1]
         print(f"[INFO] T: {T}")
+        self._motion_plan_total_steps = T  # expose T to mid-move hook
         last = None
         for i in range(T):
             joint_pos_des = BT7[:, i, :]  # [B,7]
             self.apply_actions(joint_pos_des, gripper_open=gripper_open)
+
+            mh = self._mid_move_to_ik_hook
+            if mh is not None:
+                try:
+                    mh(self, int(i), position, quaternion, bool(gripper_open))
+                except Exception as _mh_e:
+                    print(f"[WARN] _mid_move_to_ik_hook step={i}: {_mh_e}")
+
             obs = self.get_observation(gripper_open=gripper_open)
             self.record_data(obs)
-            #print(f"[INFO]: joint_pos_des_list length: {len(self.joint_pos_des_list)}, save_dict['joint_pos'] length: {len(self.save_dict['joint_pos'])}")
 
-            # Skip assertion for motion planning with save_interval > 1
-            # assert len(self.joint_pos_des_list) == len(self.save_dict["joint_pos"])
             last = joint_pos_des
         
         self.robot.update(self.sim_dt)
@@ -891,6 +908,25 @@ class BaseSimulator:
         """Remove the post-``apply_actions`` callback and reset the substep counter."""
         self.set_post_apply_actions_hook(None, reset_index=True)
 
+    def set_mid_move_to_ik_hook(
+        self,
+        hook: Optional[Callable[["BaseSimulator", int, torch.Tensor, torch.Tensor, bool], None]],
+    ) -> None:
+        """
+        Register a callback invoked **after** each ``apply_actions`` inside ``move_to_ik`` /
+        ``move_to_ik_overlay`` (once per IK iteration).
+
+        Signature: ``hook(manip, step_idx, position_goal_Bx3, quaternion_goal_Bx4, gripper_open)``.
+
+        Use a **nested** motion path that calls ``move_to_ik_overlay`` (not ``move_to_ik``) so the
+        primary ``diff_ik_controller`` state is preserved for the outer IK loop.
+        """
+        self._mid_move_to_ik_hook = hook
+
+    def clear_mid_move_to_ik_hook(self) -> None:
+        """Remove the per-iteration ``move_to_ik`` hook."""
+        self._mid_move_to_ik_hook = None
+
     # ---------- EE control ----------
     @timed("BaseSimulator.move_to")
     def move_to(
@@ -908,6 +944,30 @@ class BaseSimulator:
             position, quaternion, gripper_open=gripper_open,
         )
 
+    @timed("BaseSimulator.move_to_ik_overlay")
+    def move_to_ik_overlay(
+        self,
+        position: torch.Tensor,
+        quaternion: torch.Tensor,
+        steps: int = 50,
+        gripper_open: bool = True,
+        record: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Same contract as ``move_to_ik`` but drives ``diff_ik_controller_overlay``.
+
+        Use this for **nested** Cartesian moves (e.g. Q9) so an outer ``move_to_ik`` can keep
+        using ``diff_ik_controller`` without ``reset``/``compute`` clobbering its internal state.
+        """
+        return self._move_to_ik_impl(
+            self.diff_ik_controller_overlay,
+            position,
+            quaternion,
+            steps=steps,
+            gripper_open=gripper_open,
+            record=record,
+        )
+
     @timed("BaseSimulator.move_to_ik")
     def move_to_ik(
         self,
@@ -916,33 +976,48 @@ class BaseSimulator:
         steps: int = 50,
         gripper_open: bool = True,
         record: bool = True,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Cartesian space control: Move the end effector to the desired position and orientation using inverse kinematics.
         Works with batched envs. If inputs are 1D, they will be broadcast to all envs.
 
         Early-stop when both position and orientation errors are within tolerances.
         'steps' now acts as a max-iteration cap; the loop breaks earlier on convergence.
+
+        After each ``apply_actions``, ``_mid_move_to_ik_hook`` may run (see ``set_mid_move_to_ik_hook``).
+        Nested motion from the hook should call ``move_to_ik_overlay``, not ``move_to_ik``.
         """
-        # Ensure [B,3]/[B,4] tensors on device
+        return self._move_to_ik_impl(
+            self.diff_ik_controller,
+            position,
+            quaternion,
+            steps=steps,
+            gripper_open=gripper_open,
+            record=record,
+        )
+
+    def _move_to_ik_impl(
+        self,
+        ik_controller: DifferentialIKController,
+        position: torch.Tensor,
+        quaternion: torch.Tensor,
+        *,
+        steps: int = 50,
+        gripper_open: bool = True,
+        record: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         position, quaternion = self._ensure_batch_pose(position, quaternion)
-
-        # IK command (world frame goals)
         ee_goals = torch.cat([position, quaternion], dim=1).to(self.sim.device).float()
-        self.diff_ik_controller.reset()
-        self.diff_ik_controller.set_command(ee_goals)
+        ik_controller.reset()
+        ik_controller.set_command(ee_goals)
 
-        # Tolerances (you can tune if needed)
-        pos_tol = 3e-3  # meters
-        ori_tol = 3.0 * np.pi / 180.0  # radians (~3 degrees)
-
-        # Interpret 'steps' as max iterations; early-stop on convergence
+        pos_tol = 3e-3
+        ori_tol = 3.0 * np.pi / 180.0
         max_steps = int(steps) if steps is not None and steps > 0 else 10_000
 
-        joint_pos_des = None
+        joint_pos_des: Optional[torch.Tensor] = None
         done = torch.zeros(self.scene.num_envs, dtype=torch.bool, device=self.sim.device)
         for step_idx in range(max_steps):
-            # Current EE pose (world) and Jacobian
             jacobian = self.robot.root_physx_view.get_jacobians()[
                 :, self.ee_jacobi_idx, :, self.robot_entity_cfg.joint_ids
             ]
@@ -952,7 +1027,6 @@ class BaseSimulator:
             root_pose_w = self.robot.data.root_state_w[:, 0:7]
             joint_pos = self.robot.data.joint_pos[:, self.robot_entity_cfg.joint_ids]
 
-            # Current EE pose expressed in robot base
             ee_pos_b, ee_quat_b = subtract_frame_transforms(
                 root_pose_w[:, 0:3],
                 root_pose_w[:, 3:7],
@@ -960,36 +1034,31 @@ class BaseSimulator:
                 ee_pose_w[:, 3:7],
             )
 
-            # Compute next joint command
-            joint_pos_des = self.diff_ik_controller.compute(
-                ee_pos_b, ee_quat_b, jacobian, joint_pos
-            )
-
-            # Apply (Q6 / hooks run inside ``apply_actions`` when ``move_to`` has set them)
+            joint_pos_des = ik_controller.compute(ee_pos_b, ee_quat_b, jacobian, joint_pos)
             self.apply_actions(joint_pos_des, gripper_open=gripper_open)
 
-            # Optional recording
+            mh = self._mid_move_to_ik_hook
+            if mh is not None:
+                try:
+                    mh(self, int(step_idx), position, quaternion, bool(gripper_open))
+                except Exception as _mh_e:  # noqa: BLE001
+                    print(f"[WARN] _mid_move_to_ik_hook step={step_idx}: {_mh_e}")
+
             obs = self.get_observation(gripper_open=gripper_open)
             self.record_data(obs)
 
-            # --- Early-stop check ---
-            # Desired EE pose in base frame (convert world goal -> base)
             des_pos_b, des_quat_b = subtract_frame_transforms(
                 root_pose_w[:, 0:3], root_pose_w[:, 3:7], position, quaternion
             )
-            # Position error [B]
             pos_err = torch.norm(des_pos_b - ee_pos_b, dim=1)
-            # Orientation error [B]: angle between quaternions
-            # Note: q and -q are equivalent -> take |dot|
             dot = torch.sum(des_quat_b * ee_quat_b, dim=1).abs().clamp(-1.0, 1.0)
             ori_err = 2.0 * torch.acos(dot)
-
             done = (pos_err <= pos_tol) & (ori_err <= ori_tol)
             if bool(torch.all(done)):
                 break
 
-        # Return consistent format with motion_planning: (joint_pos, success)
         success = done.clone()
+        assert joint_pos_des is not None
         return joint_pos_des, success
 
     # ---------- Robot Waiting ----------
