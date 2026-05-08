@@ -44,6 +44,42 @@ from benchmark.grasp_question import run_grasp_question
 from benchmark.point_labeling_question import run_point_labeling_question
 from benchmark.temporal_ordering_question import run_temporal_ordering_question
 from benchmark.completion_proximity_question import run_completion_proximity_question
+
+
+def apply_runtime_compat_patches() -> None:
+    """
+    Apply runtime compatibility shims for container/library mismatches.
+
+    Isaac's replicator camera stack may call ``wp.types.array(..., owner=...)``.
+    On Warp 1.12.0 in our runtime, ``owner`` is not a supported keyword, which
+    crashes observation initialization before the benchmark starts.
+    """
+    try:
+        import warp as wp
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Compat] Warp import failed, skip patches: {exc}", flush=True)
+        return
+
+    array_ctor = getattr(wp.types, "array", None)
+    if array_ctor is None:
+        print("[Compat] warp.types.array not found; skip owner-kw patch", flush=True)
+        return
+
+    if getattr(array_ctor, "_or2s_owner_kw_compat", False):
+        return
+
+    def array_owner_kw_compat(*args, **kwargs):
+        # Warp 1.12 rejects `owner=`; dropping it preserves behavior we need here.
+        if "owner" in kwargs:
+            kwargs = dict(kwargs)
+            kwargs.pop("owner", None)
+        return array_ctor(*args, **kwargs)
+
+    array_owner_kw_compat._or2s_owner_kw_compat = True
+    wp.types.array = array_owner_kw_compat
+    print("[Compat] Enabled warp.types.array owner-kw compatibility shim", flush=True)
+
+
 def _load_task_config_for_key(key: str) -> dict:
     """Load task config from the most reliable path for a task key."""
     task_config_paths = [
@@ -176,12 +212,13 @@ def bootstrap_manip_stack_for_benchmark_key(
         task_config = None
 
     robot_pose_list = None
-    if task_config is not None:
-        if "reference_trajectory" in task_config and len(task_config["reference_trajectory"]) > 0:
-            robot_pose_list = task_config["reference_trajectory"][0].get("robot_pose", None)
-        elif "robot" in task_config and "robot_cfg" in task_config["robot"]:
+    if isinstance(task_config, dict):
+        ref_traj = task_config.get("reference_trajectory")
+        if isinstance(ref_traj, list) and len(ref_traj) > 0 and isinstance(ref_traj[0], dict):
+            robot_pose_list = ref_traj[0].get("robot_pose", None)
+        elif isinstance(task_config.get("robot"), dict) and isinstance(task_config["robot"].get("robot_cfg"), dict):
             robot_pose_list = task_config["robot"]["robot_cfg"].get("robot_pose", None)
-        elif "robot" in task_config and "initial_pose" in task_config["robot"]:
+        elif isinstance(task_config.get("robot"), dict) and "initial_pose" in task_config["robot"]:
             robot_pose_list = task_config["robot"]["initial_pose"]
 
     if robot_pose_list is None:
@@ -294,16 +331,20 @@ def run_simple_pick_place(
     try:
         # Step 0: Load all poses from task config
         print("\n[2.5] Loading poses from task config...")
-        if task_config is None:
+        if not isinstance(task_config, dict):
             print(f"    [ERROR] Task config not found!")
             return 1
 
         # Extract robot pose from reference_trajectory for consistent reset.
-        if "reference_trajectory" not in task_config or len(task_config["reference_trajectory"]) == 0:
-            print("    [ERROR] reference_trajectory missing in task config")
-            return 1
-        ref_traj = task_config["reference_trajectory"][0]
-        robot_pose_list = ref_traj["robot_pose"]
+        ref_traj = task_config.get("reference_trajectory")
+        robot_pose_list = None
+        if isinstance(ref_traj, list) and len(ref_traj) > 0 and isinstance(ref_traj[0], dict):
+            robot_pose_list = ref_traj[0].get("robot_pose")
+
+        if robot_pose_list is None:
+            # Keep running even when older task.json lacks reference_trajectory.
+            robot_pose_list = sim_cfgs["robot_cfg"]["robot_pose"]
+            print("    [WARN] reference_trajectory missing; using sim_cfgs robot_pose fallback")
         print(f"    ✓ Loaded robot_pose: {robot_pose_list[:3]}")
 
         place_dir = (place_direction or "right").strip().lower()
@@ -600,17 +641,23 @@ def main():
         metavar="G",
         help="Number of substeps between the older and newer frame in each action recognition pair.",
     )
+    parser.add_argument(
+        "--non-headless",
+        action="store_true",
+        help="Enable interactive rendering (headless is default for batch/server runs).",
+    )
     AppLauncher.add_app_launcher_args(parser)
     args_cli = parser.parse_args()
 
-    # Set headless mode
-    args_cli.headless = True
+    # Keep headless default for server reliability, but allow explicit GUI runs.
+    args_cli.headless = not bool(getattr(args_cli, "non_headless", False))
     args_cli.enable_cameras = True
 
     simulation_app = None
     ret = 1
 
     try:
+        apply_runtime_compat_patches()
         # Launch app
         app_launcher = AppLauncher(vars(args_cli))
         simulation_app = app_launcher.app
@@ -620,6 +667,7 @@ def main():
             "Benchmark runner (B=1): grasp, placement, action recognition / forward dynamics inline, post-place VQA",
             flush=True,
         )
+        print(f"Render mode: {'headless' if args_cli.headless else 'non-headless'}", flush=True)
         print("=" * 70 + "\n", flush=True)
 
         # Run task

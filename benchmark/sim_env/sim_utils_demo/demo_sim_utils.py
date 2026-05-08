@@ -136,20 +136,40 @@ def load_sim_parameters(base_dir: Path, key: str) -> Dict[str, Any]:
     }
 
     # Demo cfg
-    # Get grasp path from scene dict or use default
-    obj_data = scene_dict.get("objects", {}).get("1", {})
+    manip_object_id = str(scene_dict.get("manipulated_oid", "1"))
+    objects_dict = scene_dict.get("objects", {})
+    obj_data = objects_dict.get(manip_object_id, {}) or objects_dict.get(str(manip_object_id), {})
+
+    # Prefer object-specific grasp/traj metadata from scene.json.
     grasp_path_in_scene = obj_data.get("grasps", "")
     if grasp_path_in_scene:
         grasp_path = resolve_docker_path(grasp_path_in_scene, base_dir, key)
     else:
-        grasp_path = str(base_dir / "outputs" / key / "grasps" / "1_signholder_grasp.npz")
+        grasp_path = str(base_dir / "outputs" / key / "grasps" / f"{manip_object_id}_grasp.npz")
+
+    traj_key = scene_dict.get("traj_key", "fdpose_trajs")
+    traj_candidates = [
+        obj_data.get("final_trajs"),
+        obj_data.get(traj_key),
+        obj_data.get("fdpose_trajs_recomputed"),
+        obj_data.get("fdpose_trajs"),
+        str(base_dir / "outputs" / key / "simulation" / f"{manip_object_id}_final_traj.npy"),
+    ]
+    traj_path = ""
+    for candidate in traj_candidates:
+        if not candidate:
+            continue
+        resolved = resolve_docker_path(str(candidate), base_dir, key)
+        traj_path = resolved
+        if Path(resolved).exists():
+            break
 
     demo_cfg = {
-        "manip_object_id": scene_dict.get("manipulated_oid", "1"),
+        "manip_object_id": manip_object_id,
         "final_gripper_closed": scene_dict.get("gripper_closed", False),
         "task_type": scene_dict.get("task_type", "simple_pick_place"),
         "grasp_path": grasp_path,
-        "traj_path": str(base_dir / "outputs" / key / "simulation" / "1_final_traj.npy"),
+        "traj_path": traj_path,
         "goal_offset": 0.03,
         # Keep deterministic grasp replay behavior for benchmark stability.
         "grasp_idx": 0,
