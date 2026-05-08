@@ -71,3 +71,13 @@ class QuestionFamily(str, Enum):
     ``--batched-four-env`` uses four cloned envs for batched IK.
     See ``forward_dynamics_question.py``.
     """
+
+    FINGER_TRAJECTORY = "finger_trajectory"
+    """
+    Video-based MCQ: four trajectories overlaid on the first frame, one of which is the
+    ground-truth thumb-index midpoint path extracted by WiLoR. The VLM must identify
+    which trajectory (A-D) is correct.
+    Requires a real video input (not simulator RGB). GroundingDINO is used to confirm
+    hand presence before running WiLoR per-frame.
+    See ``finger_trajectory_question.py``.
+    """
