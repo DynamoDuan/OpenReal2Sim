@@ -30,11 +30,18 @@ SLOT_DESCRIPTIONS: List[str] = [
     "after the object is grasped and lifted",
     "during placement, arm over/near the goal (before final place moment)",
     "after the object is down on the table but before the final settle / end of motion",
-    "after the object is placed and the motion has settled (most complete)",
+    "after the object is placed and the motion has settled",
 ]
 PANEL_LETTERS: List[str] = ["A", "B", "C", "D", "E"]
 # post_place is index 4 in SLOT_NAMES (latest in time)
 TIME_INDEX_DONE = 4
+
+
+def _draw_panel_label(img: np.ndarray, text: str, origin: Tuple[int, int]) -> None:
+    (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    x, y = origin
+    cv2.rectangle(img, (x - 4, y - th - 5), (x + tw + 4, y + base + 4), (0, 0, 0), -1)
+    cv2.putText(img, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
 
 def _parse_a_to_e(response: str) -> Optional[str]:
@@ -67,15 +74,7 @@ def build_five_panel_composite(
             img = np.stack([img, img, img], axis=-1)
         sm = cv2.resize(img, (panel_w, panel_h))
         lab = PANEL_LETTERS[p]
-        cv2.putText(
-            sm,
-            f"Panel {lab}",
-            (6, 26),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 255, 200),
-            2,
-        )
+        _draw_panel_label(sm, f"Panel {lab}", (6, 26))
         row.append(sm)
     composite = np.hstack(row)
     p_done = int(np.where(np.array(order) == TIME_INDEX_DONE)[0][0])
@@ -108,15 +107,16 @@ def run_completion_proximity_question(
     )
     prompt = (
         task_head
-        + "**Process (multiple choice).** You see **five** camera images in one row, labeled "
-        "**Panel A through E** from left to right. They are all from a **single** pick-and-place "
-        "episode"
+        + "**Process (multiple choice).** You see five camera images in one row, labeled "
+        "Panel A through E from left to right. They are all from one pick-and-place episode"
         + (" for the task above" if td else "")
-        + ", but the **time order is shuffled**. The stages in real time are: "
+        + ", but the time order is shuffled. The stages in real time include: "
         f"{desc_block}.\n\n"
         "**Question:** which single panel (A, B, C, D, or E) shows the state that is "
         "**closest to full task completion** (i.e. nearest the **end** of the process)?\n\n"
-        "Reply with one letter A, B, C, D, or E after the word Answer:\n\nAnswer:"
+        "Return exactly one line in this format:\n"
+        "Answer: <A|B|C|D|E>\n"
+        "Example: Answer: D"
     )
     try:
         raw = pipeline._query_vlm(composite, prompt)  # noqa: SLF001

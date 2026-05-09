@@ -79,25 +79,28 @@ class HeuristicManipulation(BaseSimulator):
         # #region agent log
         import json as _agent_json, time as _agent_time
         _demo = sim_cfgs.get("demo_cfg") if isinstance(sim_cfgs, dict) else None
-        with open("/home/peiqiduan/.cursor/debug-f9ab44.log", "a") as _agent_f:
-            _agent_f.write(
-                _agent_json.dumps(
-                    {
-                        "sessionId": "f9ab44",
-                        "timestamp": int(_agent_time.time() * 1000),
-                        "hypothesisId": "H3-H4",
-                        "location": "sim_heuristic_manip.py:HeuristicManipulation.__init__",
-                        "message": "sim_cfgs shape before subscript demo_cfg",
-                        "data": {
-                            "sim_cfgs_type": type(sim_cfgs).__name__,
-                            "demo_cfg_type": type(_demo).__name__ if _demo is not None else None,
-                            "demo_cfg_is_dict": isinstance(_demo, dict),
-                        },
-                        "runId": "post-fix-verify",
-                    }
+        try:
+            with open("/home/peiqiduan/.cursor/debug-f9ab44.log", "a") as _agent_f:
+                _agent_f.write(
+                    _agent_json.dumps(
+                        {
+                            "sessionId": "f9ab44",
+                            "timestamp": int(_agent_time.time() * 1000),
+                            "hypothesisId": "H3-H4",
+                            "location": "sim_heuristic_manip.py:HeuristicManipulation.__init__",
+                            "message": "sim_cfgs shape before subscript demo_cfg",
+                            "data": {
+                                "sim_cfgs_type": type(sim_cfgs).__name__,
+                                "demo_cfg_type": type(_demo).__name__ if _demo is not None else None,
+                                "demo_cfg_is_dict": isinstance(_demo, dict),
+                            },
+                            "runId": "post-fix-verify",
+                        }
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
+        except OSError:
+            pass
         # #endregion
         robot_pose = torch.tensor(
             sim_cfgs["robot_cfg"]["robot_pose"],

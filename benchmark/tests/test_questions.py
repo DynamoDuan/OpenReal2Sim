@@ -1,6 +1,15 @@
 """
 Unit tests for benchmark question modules.
 No Isaac Sim or GPU required.
+
+Run locally::
+
+    python3 -m pip install --user pytest numpy opencv-python-headless pillow
+    python3 -m pytest benchmark/tests/test_questions.py -v
+
+``-v`` / ``--verbose`` prints one line per test (name and PASSED/FAILED).
+For more detail on failures use ``--tb=long``. End-to-end (Isaac + Docker) is not run here;
+see ``benchmark/scripts/run_e2e_scene_docker.sh``.
 """
 import numpy as np
 import pytest

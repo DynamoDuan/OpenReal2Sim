@@ -36,6 +36,13 @@ SLOT_NAMES: List[str] = [
 ]
 
 
+def _draw_panel_label(img: np.ndarray, text: str, origin: Tuple[int, int]) -> None:
+    (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+    x, y = origin
+    cv2.rectangle(img, (x - 4, y - th - 5), (x + tw + 4, y + base + 4), (0, 0, 0), -1)
+    cv2.putText(img, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+
 def _order_string(seq: List[str]) -> str:
     return " → ".join(seq)
 
@@ -75,15 +82,7 @@ def build_shuffled_panels(
             img = np.stack([img, img, img], axis=-1)
         sm = cv2.resize(img, (panel_w, panel_h))
         lab = PANEL_LETTERS[p]
-        cv2.putText(
-            sm,
-            f"Panel {lab}",
-            (6, 28),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 0),
-            2,
-        )
+        _draw_panel_label(sm, f"Panel {lab}", (6, 28))
         row.append(sm)
     composite = np.hstack(row)
 
@@ -151,18 +150,17 @@ def run_temporal_ordering_question(
     task_blurb = (
         lead
         + action_line
-        + " The canvas shows FIVE sub-images in one row, "
-        "labeled Panel A, B, C, D, E from **left to right** (A is leftmost). "
-        "Each sub-image was taken at a **different** time: before grasp, after grasp+lift, "
-        "twice in the middle of the motion, and after final placement. "
-        "The times are shuffled; your job is the **chronological** order of these five panels, "
-        "from the earliest time to the latest."
+        + " The canvas shows five shuffled sub-images in one row, labeled Panel A through E "
+        "from left to right. Pick the option whose sequence is the chronological order, "
+        "earliest first."
     )
     prompt = (
         task_blurb
         + "\n\nWhich option (A, B, C, or D) is the **correct** chronological order?\n"
         + "\n".join(opt_labels)
-        + "\n\nReply with a single letter A, B, C, or D after the word Answer:\n\nAnswer:"
+        + "\n\nReturn exactly one line in this format:\n"
+        "Answer: <A|B|C|D>\n"
+        "Example: Answer: B"
     )
     try:
         raw = pipeline._query_vlm(composite, prompt)  # noqa: SLF001

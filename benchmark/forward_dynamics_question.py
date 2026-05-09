@@ -65,6 +65,13 @@ DIR_BASE_VEC: Dict[str, np.ndarray] = {
 }
 
 
+def _draw_panel_label(img: np.ndarray, text: str, origin: Tuple[int, int]) -> None:
+    (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    x, y = origin
+    cv2.rectangle(img, (x - 4, y - th - 5), (x + tw + 4, y + base + 4), (0, 0, 0), -1)
+    cv2.putText(img, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+
+
 def _letterbox_resize_rgb(
     rgb: np.ndarray,
     out_w: int,
@@ -905,7 +912,7 @@ def _run_forward_dynamics_with_snap(
         lab = letters[p]
         if di == correct_di:
             correct_label = lab
-        cv2.putText(sm, f"Panel {lab}", (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 100), 2)
+        _draw_panel_label(sm, f"Panel {lab}", (4, 22))
         row_panels.append(sm)
     bottom = np.hstack(row_panels)
     tw = bottom.shape[1]
@@ -927,13 +934,6 @@ def _run_forward_dynamics_with_snap(
         "Then the gripper **opens** (releases the object) and physics settles briefly before the photo.\n"
         if open_gripper_after_move else ""
     )
-    sync_note = (
-        "**Panel construction:** For **three** of the four bottom images, the **object and the rest "
-        "of the scene** are taken from the **true outcome** of moving in the **arrow** direction and "
-        "then releasing. The **robot arm** in those three reflects one of the **other** horizontal "
-        "moves. **One** bottom image is the fully self-consistent render for its column's move.\n"
-        if align_eff and open_gripper_after_move and main_release_state is not None else ""
-    )
     prompt = (
         lead
         + "**Forward dynamics:** From one grasped state, imagine a small **horizontal** "
@@ -941,11 +941,13 @@ def _run_forward_dynamics_with_snap(
         "The **top** image is the current view with a **yellow arrow**: it shows the direction "
         "the gripper will move **next** (forward = +base X, backward = −base X, left = +base Y, "
         "right = −base Y).\n"
-        + release_note + sync_note
+        + release_note
         + "The **bottom** row has four images **A–D** (left to right). Each column corresponds to "
         "**one** of the four axis-aligned moves from the **same** initial grasped state.\n\n"
         "Which panel (A, B, C, or D) matches the view **after** moving in the arrow direction?\n"
-        "Reply with a single letter after the word Answer:\n\nAnswer:"
+        "Return exactly one line in this format:\n"
+        "Answer: <A|B|C|D>\n"
+        "Example: Answer: B"
     )
 
     try:
@@ -1202,7 +1204,7 @@ def run_inline_forward_dynamics(
         lab = letters[p]
         if di == correct_di:
             correct_label = lab
-        cv2.putText(sm, f"Panel {lab}", (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 100), 2)
+        _draw_panel_label(sm, f"Panel {lab}", (4, 22))
         row_panels.append(sm)
     bottom = np.hstack(row_panels)
     tw = bottom.shape[1]
@@ -1227,7 +1229,9 @@ def run_inline_forward_dynamics(
         "The **bottom** row has four images **A–D** (left to right). Each column corresponds to "
         "**one** of the four axis-aligned moves from the **same** initial grasped state.\n\n"
         "Which panel (A, B, C, or D) matches the view **after** moving in the arrow direction?\n"
-        "Reply with a single letter after the word Answer:\n\nAnswer:"
+        "Return exactly one line in this format:\n"
+        "Answer: <A|B|C|D>\n"
+        "Example: Answer: B"
     )
 
     try:
@@ -1462,7 +1466,7 @@ def run_batched_forward_dynamics(
         lab   = letters[p]
         if di == correct_di:
             correct_label = lab
-        cv2.putText(sm, f"Panel {lab}", (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 100), 2)
+        _draw_panel_label(sm, f"Panel {lab}", (4, 22))
         row_panels.append(sm)
     bottom    = np.hstack(row_panels)
     tw        = bottom.shape[1]
@@ -1487,7 +1491,9 @@ def run_batched_forward_dynamics(
         "The **bottom** row has four images **A–D** (left to right). Each column corresponds to "
         "**one** of the four axis-aligned moves from the **same** initial grasped state.\n\n"
         "Which panel (A, B, C, or D) matches the view **after** moving in the arrow direction?\n"
-        "Reply with a single letter after the word Answer:\n\nAnswer:"
+        "Return exactly one line in this format:\n"
+        "Answer: <A|B|C|D>\n"
+        "Example: Answer: B"
     )
 
     try:

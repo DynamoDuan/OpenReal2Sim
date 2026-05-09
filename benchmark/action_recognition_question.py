@@ -96,8 +96,16 @@ def run_action_recognition_question(
             "You see two camera images: left = earlier, right = next. "
             "Focus on the robot end-effector / gripper motion between the two frames.\n\n"
         )
-    prompt = sp + "Which option best describes that motion?\n" + "\n".join(lines)
-    prompt += "\n\nReply with a single letter A, B, C, or D after the word Answer:\n\nAnswer:"
+    prompt = (
+        sp
+        + "Choose A if motion is dominantly along the table plane, B if dominantly vertical, "
+        "C if nearly stationary, and D otherwise (oblique or mixed motion).\n\n"
+        "Which option best describes that motion?\n"
+        + "\n".join(lines)
+        + "\n\nReturn exactly one line in this format:\n"
+        "Answer: <A|B|C|D>\n"
+        "Example: Answer: A"
+    )
     try:
         raw = pipeline._query_vlm(img, prompt)  # noqa: SLF001
     except Exception as e:  # noqa: BLE001

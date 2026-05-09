@@ -161,9 +161,18 @@ def create_robot():
         "init_scene_configs/init_scene_from_scene_dict must be called first."
     )
     robot = FRANKA_PANDA_HIGH_PD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    _apply_local_franka_usd_override(robot)
     robot.init_state.pos = tuple(_SCENE_CTX.robot_pos)
     robot.init_state.rot = tuple(_SCENE_CTX.robot_rot)
     return robot
+
+
+def _apply_local_franka_usd_override(robot_cfg):
+    """Optionally use a local Franka USD when remote Isaac assets are unavailable."""
+    usd_path = os.environ.get("OPENREAL2SIM_FRANKA_USD_PATH", "").strip()
+    if usd_path:
+        robot_cfg.spawn.usd_path = usd_path
+    return robot_cfg
 
 
 # --------------------------------------------------------------------------------------
@@ -213,13 +222,19 @@ def build_tabletop_scene_cfg(has_collision: bool = True):
     bg_rigid_cfg = schemas_cfg.RigidBodyPropertiesCfg(**_bg["rigid_props"])
     bg_colli_cfg = schemas_cfg.CollisionPropertiesCfg(**_bg["collision_props"])
 
-    # add another ground plane (mainly for better visualization)
-    base_attrs["backgroundn"] = AssetBaseCfg(
-        prim_path="/World/defaultGroundPlane",
-        spawn=sim_utils.GroundPlaneCfg(),
-    )
-    z = float(C.ground_z if C.ground_z is not None else 0.0)
-    base_attrs["backgroundn"].init_state.pos = (0.0, 0.0, z - 0.2)
+    # The extra Isaac default ground plane references a remote NVIDIA asset in
+    # some headless installs. Keep it opt-in; the task USD is the real background.
+    if os.environ.get("OPENREAL2SIM_ADD_DEFAULT_GROUND_PLANE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        base_attrs["backgroundn"] = AssetBaseCfg(
+            prim_path="/World/defaultGroundPlane",
+            spawn=sim_utils.GroundPlaneCfg(),
+        )
+        z = float(C.ground_z if C.ground_z is not None else 0.0)
+        base_attrs["backgroundn"].init_state.pos = (0.0, 0.0, z - 0.2)
 
     # ---------- Background ----------
     if C.use_ground_plane:
@@ -247,8 +262,8 @@ def build_tabletop_scene_cfg(has_collision: bool = True):
 
     # Placeholder entries to be replaced in __post_init__
     base_attrs["camera"] = CameraCfg(prim_path="{ENV_REGEX_NS}/Camera")
-    base_attrs["robot"] = FRANKA_PANDA_HIGH_PD_CFG.replace(
-        prim_path="{ENV_REGEX_NS}/Robot"
+    base_attrs["robot"] = _apply_local_franka_usd_override(
+        FRANKA_PANDA_HIGH_PD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
     )
 
     # Instantiate objects
