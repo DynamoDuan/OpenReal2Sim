@@ -36,9 +36,9 @@ from io import BytesIO
 # IsaacLab imports
 from isaaclab.utils.math import subtract_frame_transforms
 
-# Add paths
-project_root = Path("/home/peiqiduan/OpenReal2Sim")
-sim_env_dir = project_root / "benchmark" / "sim_env"
+# Add paths: always use this repo's ``benchmark/sim_env`` (VLM layout), not a host-specific clone path.
+_VLM_ROOT = Path(__file__).resolve().parents[2]
+sim_env_dir = _VLM_ROOT / "benchmark" / "sim_env"
 sys.path.insert(0, str(sim_env_dir))
 
 
@@ -135,6 +135,10 @@ class BenchmarkPipeline:
         # Forward dynamics: inline VQA when ``forward_dynamics_flag`` is set (CLI ``--forward-dynamics``).
         self.forward_dynamics_flag: bool = False
         self.forward_dynamics_task_description: str = ""
+
+        # Set true after ``HeuristicManipulation.inference()`` when the stack reports success.
+        # Elongated tools can fail geometry-based hold checks while still being grasped.
+        self.heuristic_manip_reported_success: bool = False
 
         print(f"[BenchmarkPipeline] Initialized with VLM server at {vlm_url}")
 
@@ -418,13 +422,24 @@ class BenchmarkPipeline:
             "segmask": segmask
         }
 
+    def _skip_execution_video(self) -> bool:
+        for _ev in (
+            os.environ.get("OPENREAL2SIM_SKIP_EXECUTION_VIDEO", ""),
+            os.environ.get("SKIP_VIDEO", ""),
+        ):
+            if _ev.strip().lower() in ("1", "true", "yes"):
+                return True
+        return False
+
     def save_execution_video(self, video_name: str = "execution") -> str:
         """Save execution video from manip's collected frames."""
+        if self._skip_execution_video():
+            print(f"[BenchmarkPipeline] Skipping video save for {video_name}", flush=True)
+            return None
+
         if self.manip is None or "rgb" not in self.manip.save_dict:
             print("[WARNING] No RGB frames to save")
             return None
-
-        import imageio
 
         # Get frames from manip.save_dict
         rgb_frames = self.manip.save_dict["rgb"]
@@ -532,10 +547,31 @@ class BenchmarkPipeline:
                 rgb = (rgb * 255).astype(np.uint8)
             frames.append(rgb)
 
-        # Save video
+        # Save video — prefer OpenCV to avoid imageio/ffmpeg subprocess hangs in headless runs.
         video_path = self.output_dir / f"{video_name}.mp4"
-        imageio.mimsave(str(video_path), frames, fps=10)
-        print(f"[BenchmarkPipeline] Saved video to {video_path} ({len(frames)} frames)")
+        fps = 10
+        h, w = frames[0].shape[:2]
+        wrote = False
+        try:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(str(video_path), fourcc, float(fps), (w, h))
+            if writer.isOpened():
+                for rgb in frames:
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    writer.write(bgr)
+                writer.release()
+                wrote = True
+            else:
+                writer.release()
+        except Exception as _e_cv:
+            print(f"[BenchmarkPipeline] OpenCV video write failed ({_e_cv}); trying imageio", flush=True)
+
+        if not wrote:
+            import imageio
+
+            imageio.mimsave(str(video_path), frames, fps=fps, macro_block_size=1)
+
+        print(f"[BenchmarkPipeline] Saved video to {video_path} ({len(frames)} frames)", flush=True)
         return str(video_path)
 
     def save_segmask(self, segmask: np.ndarray, name: str = "segmask") -> str:
@@ -981,17 +1017,8 @@ class BenchmarkPipeline:
             camera_data["rgb"], candidates
         )
 
-        # Format prompt
-        prompt = f"""Question: {question_text}
-
-Candidates:"""
         labels = ['A', 'B', 'C', 'D']
-        for i, cand in enumerate(candidates):
-            pos = cand.get('position', 'unknown')
-            desc = cand.get('description', f"Position at {pos}")
-            prompt += f"\n{labels[i]}. {desc}"
-
-        prompt += "\n\nPlease provide your answer as a single letter (A, B, C, or D).\n\nAnswer:"
+        prompt = self._build_q1_prompt(question_text, candidates)
 
         # Query VLM
         response = self._query_vlm(annotated, prompt)
@@ -1065,7 +1092,11 @@ Task: {task_description}
 
 The image shows a 5x5 grid dividing the workspace (columns a-e left-to-right, rows 1-5 bottom-to-top).
 
-Which tile should the object be placed in? Return just the tile label like "c3"."""
+Which tile should the object be placed in?
+
+Return exactly one line in this format:
+Answer: <tile>
+Example: Answer: d3"""
 
         response1 = self._query_vlm(annotated_grid, prompt_round1)
         target_tile = self._extract_tile_from_response(response1)
@@ -1108,7 +1139,8 @@ Select:
 2. target_keypoint: Which Q[i] placement location (index number)
 3. post_contact_tile: Which tile to exit through after release (e.g., "d3")
 
-Return your answer as JSON:
+Return only valid JSON, no prose, no markdown, no code fences. All keys are required.
+Example:
 {{
     "function_keypoint": 0,
     "target_keypoint": 2,
@@ -1129,7 +1161,8 @@ Select:
 1. target_keypoint: Which Q[i] placement location (index number)
 2. post_contact_tile: Which tile to exit through after release (e.g., "d3")
 
-Return your answer as JSON:
+Return only valid JSON, no prose, no markdown, no code fences. All keys are required.
+Example:
 {{
     "target_keypoint": 2,
     "post_contact_tile": "d3"
@@ -1298,11 +1331,20 @@ Return your answer as JSON:
         cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
         # Draw candidates as Q[i]
+        q_points = [(int(x), int(y)) for y, x, _d in candidates]
+        q_labels = [f"Q{i}" for i in range(len(candidates))]
+        q_origins = self._compute_compact_label_origins(annotated.shape, q_points, q_labels)
         for i, (y, x, d) in enumerate(candidates):
-            cv2.circle(annotated, (int(x), int(y)), 10, (255, 0, 0), -1)
+            _ = d
+            cv2.circle(annotated, (int(x), int(y)), 10, (0, 90, 255), -1)
             cv2.circle(annotated, (int(x), int(y)), 6, (255, 255, 255), -1)
-            cv2.putText(annotated, f"Q{i}", (int(x) + 12, int(y) + 5),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 0), 2)
+            self._draw_text_with_plate(
+                annotated,
+                f"Q{i}",
+                q_origins[i],
+                font_scale=0.45,
+                color=(0, 90, 255),
+            )
 
         return annotated
 
@@ -1342,24 +1384,44 @@ Return your answer as JSON:
 
         # Draw P points on object (RED) - function point candidates
         if obj_candidates is not None and len(obj_candidates) > 0:
+            p_points = [(int(x), int(y)) for y, x in obj_candidates]
+            p_labels = [f"P{i}" for i in range(len(obj_candidates))]
+            p_origins = self._compute_compact_label_origins(annotated.shape, p_points, p_labels)
             for i, (y, x) in enumerate(obj_candidates):
-                cv2.circle(annotated, (int(x), int(y)), 10, (0, 0, 255), -1)
+                cv2.circle(annotated, (int(x), int(y)), 10, (255, 0, 0), -1)
                 cv2.circle(annotated, (int(x), int(y)), 6, (255, 255, 255), -1)
-                cv2.putText(annotated, f"P{i}", (int(x) + 12, int(y) - 5),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 2)
+                self._draw_text_with_plate(
+                    annotated,
+                    f"P{i}",
+                    p_origins[i],
+                    font_scale=0.45,
+                    color=(255, 0, 0),
+                )
 
         # Draw Q points in target tile (BLUE) - target keypoint candidates
+        q_points = [(int(x), int(y)) for y, x, _d in target_candidates]
+        q_labels = [f"Q{i}" for i in range(len(target_candidates))]
+        q_origins = self._compute_compact_label_origins(annotated.shape, q_points, q_labels)
         for i, (y, x, d) in enumerate(target_candidates):
-            cv2.circle(annotated, (int(x), int(y)), 10, (255, 0, 0), -1)
+            _ = d
+            cv2.circle(annotated, (int(x), int(y)), 10, (0, 90, 255), -1)
             cv2.circle(annotated, (int(x), int(y)), 6, (255, 255, 255), -1)
-            cv2.putText(annotated, f"Q{i}", (int(x) + 12, int(y) + 5),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 0), 2)
+            self._draw_text_with_plate(
+                annotated,
+                f"Q{i}",
+                q_origins[i],
+                font_scale=0.45,
+                color=(0, 90, 255),
+            )
 
         return annotated
 
     def _extract_tile_from_response(self, response: str) -> str:
         """Extract tile label (e.g., 'c3') from VLM response."""
         import re
+        answer_match = re.search(r'answer\s*:\s*["\']?([a-e][1-5])["\']?', response.lower())
+        if answer_match:
+            return answer_match.group(1)
         # Look for patterns like "c3", "tile c3", etc.
         match = re.search(r'["\']?([a-e][1-5])["\']?', response.lower())
         if match:
@@ -1479,6 +1541,12 @@ Return your answer as JSON:
             target_2d = waypoint_answer.get("target_keypoint_2d")
             target_depth = waypoint_answer.get("target_keypoint_depth", 0.6)
             post_tile = waypoint_answer.get("post_contact_tile", "d3")
+            placement_mode = str(waypoint_answer.get("placement_mode", "ee")).lower()
+            pure_render_mode = placement_mode in (
+                "pure_render",
+                "pure_render_overlap",
+                "pure_render_com_xy_ground",
+            )
 
             if target_2d is None:
                 print("  [ERROR] No target_keypoint_2d in waypoint_answer")
@@ -1509,15 +1577,27 @@ Return your answer as JSON:
             # **and** the EE–COM gap is large.
             if (not hold_ok) and hold_dist > 0.24:
                 if obj_now[2] < 0.055:
+                    if pure_render_mode:
+                        print(
+                            "  [WARN] Object likely dropped, but pure-render placement "
+                            "is enabled; continuing with direct object placement."
+                        )
+                    elif getattr(self, "heuristic_manip_reported_success", False):
+                        print(
+                            "  [WARN] Hold geometry ambiguous (low COM + far EE) but "
+                            "heuristic grasp pipeline reported success; continuing placement."
+                        )
+                    else:
+                        print(
+                            "  [ERROR] Object likely dropped (COM very low + far from EE); "
+                            "aborting placement."
+                        )
+                        return False
+                else:
                     print(
-                        "  [ERROR] Object likely dropped (COM very low + far from EE); "
-                        "aborting placement."
+                        "  [WARN] Hold check is conservative for this geometry; "
+                        "continuing placement."
                     )
-                    return False
-                print(
-                    "  [WARN] Hold check is conservative for this geometry; "
-                    "continuing placement."
-                )
 
             camera_data = self.get_camera_data()
             rgb, depth = camera_data["rgb"], camera_data["depth"]
@@ -1530,9 +1610,14 @@ Return your answer as JSON:
             if self.grasp_offset is None or self.function_point_3d is None:
                 print("  [ERROR] Missing grasp offset/function point. Aborting placement.")
                 return False
-            if self.transform_suspect:
+            if self.transform_suspect and not pure_render_mode:
                 print("  [ERROR] Transform self-check marked this state as inconsistent. Aborting placement.")
                 return False
+            if self.transform_suspect and pure_render_mode:
+                print(
+                    "  [WARN] Transform self-check marked this state as inconsistent, "
+                    "but pure-render placement is enabled; continuing with direct object placement."
+                )
 
             # Clamp target pixel into image bounds and sanitize depth.
             h, w = depth_2d.shape
@@ -1593,9 +1678,10 @@ Return your answer as JSON:
 
             # Optional debug/baseline mode: bypass EE planning and place object directly.
             # This gives a pure-render "ideal target" visualization to validate coordinates.
-            placement_mode = str(waypoint_answer.get("placement_mode", "ee")).lower()
             if placement_mode in ("pure_render", "pure_render_overlap", "pure_render_com_xy_ground"):
                 print("  [PURE_RENDER] Bypassing EE motion; placing object directly.")
+                if self.temporal_order_vqa_enabled:
+                    self.capture_temporal_order_frame("action_mid_1")
                 obj_state = self.object_prim.data.root_state_w[:, :7].clone()
                 obj_root_now = obj_state[0, :3].detach().cpu().numpy()
                 obj_com_now = self.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
@@ -1651,10 +1737,15 @@ Return your answer as JSON:
 
                 # Keep object pinned for debug rendering frames (pure-render baseline),
                 # otherwise physics can drift it before we capture overlays/video.
-                for _ in range(40):
+                for step_idx in range(40):
                     self.object_prim.write_root_pose_to_sim(obj_state, env_ids=env_ids)
                     self.object_prim.write_data_to_sim()
                     self.manip.step()
+                    if step_idx == 4 and self.temporal_order_vqa_enabled:
+                        self.capture_temporal_order_frame("action_mid_2")
+
+                if self.temporal_order_vqa_enabled:
+                    self.capture_temporal_order_frame("post_place")
 
                 debug_points = {
                     "target_world_raw": target_point_3d_raw,
@@ -1676,6 +1767,7 @@ Return your answer as JSON:
                 else:
                     pure_name = "placement_pure_render"
                 self.save_execution_video(pure_name)
+                video_saved = True
                 print("  [PURE_RENDER] Placement complete.")
                 return True
 
@@ -2058,19 +2150,183 @@ Return your answer as JSON:
 
     # ============ Annotation Helpers ============
 
+    @staticmethod
+    def _draw_text_with_plate(
+        image: np.ndarray,
+        text: str,
+        origin: Tuple[int, int],
+        *,
+        font_scale: float,
+        color: Tuple[int, int, int],
+        thickness: int = 2,
+    ) -> None:
+        (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+        x, y = origin
+        cv2.rectangle(image, (x - 3, y - th - 4), (x + tw + 3, y + base + 3), (0, 0, 0), -1)
+        cv2.putText(image, text, origin, cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, thickness)
+
+    @staticmethod
+    def _compute_compact_label_origins(
+        image_shape: Tuple[int, int, int],
+        points_xy: List[Tuple[int, int]],
+        labels: List[str],
+        *,
+        font_scale: float = 0.45,
+        thickness: int = 2,
+        pad: int = 4,
+    ) -> List[Tuple[int, int]]:
+        h, w = image_shape[:2]
+        n = len(points_xy)
+        if n == 0:
+            return []
+        order = sorted(range(n), key=lambda idx: (points_xy[idx][0], points_xy[idx][1]))
+        origins: List[Tuple[int, int]] = [(0, 0)] * n
+        placed_boxes: List[Tuple[int, int, int, int]] = []
+        for rank, idx in enumerate(order):
+            x, y = points_xy[idx]
+            label = labels[idx]
+            (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+            prefer_top = (rank % 2 == 0)
+            top_y = y - 12
+            bot_y = y + th + 14
+            x_center = x - (tw // 2)
+            primary_y = top_y if prefer_top else bot_y
+            secondary_y = bot_y if prefer_top else top_y
+            candidates: List[Tuple[int, int, int]] = []
+            for dx in (0, 6, -6, 10, -10):
+                candidates.append((x_center + dx, primary_y, 0))
+            for dx in (0, 6, -6, 10, -10):
+                candidates.append((x_center + dx, secondary_y, 20))
+
+            best_origin = (
+                int(np.clip(x_center, 0, max(0, w - tw - pad))),
+                int(np.clip(primary_y, th + pad, max(th + pad, h - base - pad))),
+            )
+            best_score = float("inf")
+            for tx_raw, ty_raw, lane_penalty in candidates:
+                tx = int(np.clip(tx_raw, 0, max(0, w - tw - pad)))
+                ty = int(np.clip(ty_raw, th + pad, max(th + pad, h - base - pad)))
+                box = (tx - pad, ty - th - pad, tx + tw + pad, ty + base + pad)
+                overlap = 0
+                for bx0, by0, bx1, by1 in placed_boxes:
+                    ix0, iy0 = max(box[0], bx0), max(box[1], by0)
+                    ix1, iy1 = min(box[2], bx1), min(box[3], by1)
+                    if ix1 > ix0 and iy1 > iy0:
+                        overlap += (ix1 - ix0) * (iy1 - iy0)
+                score = overlap * 1_000_000.0 + lane_penalty + abs(tx - x_center)
+                if score < best_score:
+                    best_score = score
+                    best_origin = (tx, ty)
+            tx, ty = best_origin
+            placed_boxes.append((tx - pad, ty - th - pad, tx + tw + pad, ty + base + pad))
+            origins[idx] = best_origin
+        return origins
+
+    @staticmethod
+    def _compute_label_origins(
+        image_shape: tuple[int, int, int],
+        points_xy: List[Tuple[int, int]],
+        labels: List[str],
+        *,
+        font_scale: float = 0.9,
+        thickness: int = 2,
+        pad: int = 7,
+    ) -> List[Tuple[int, int]]:
+        """Place text labels around points while minimizing overlap."""
+        h, w = image_shape[:2]
+        placed_boxes: List[Tuple[int, int, int, int]] = []
+        origins: List[Tuple[int, int]] = []
+        offsets: List[Tuple[int, int]] = [
+            (22, -18),
+            (22, 18),
+            (-42, -18),
+            (-42, 18),
+            (26, 0),
+            (-46, 0),
+            (0, -24),
+            (0, 24),
+        ]
+
+        for (x, y), label in zip(points_xy, labels):
+            (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+            best_origin = (
+                int(np.clip(x + 22, 0, max(0, w - tw - pad))),
+                int(np.clip(y - 18, th + pad, max(th + pad, h - base - pad))),
+            )
+            best_score = float("inf")
+            for ox, oy in offsets:
+                tx = int(np.clip(x + ox, 0, max(0, w - tw - pad)))
+                ty = int(np.clip(y + oy, th + pad, max(th + pad, h - base - pad)))
+                box = (tx - pad, ty - th - pad, tx + tw + pad, ty + base + pad)
+                overlap = 0
+                for bx0, by0, bx1, by1 in placed_boxes:
+                    ix0, iy0 = max(box[0], bx0), max(box[1], by0)
+                    ix1, iy1 = min(box[2], bx1), min(box[3], by1)
+                    if ix1 > ix0 and iy1 > iy0:
+                        overlap += (ix1 - ix0) * (iy1 - iy0)
+                score = overlap * 1_000_000.0 + abs(ox) + 0.35 * abs(oy)
+                if score < best_score:
+                    best_score = score
+                    best_origin = (tx, ty)
+
+            tx, ty = best_origin
+            placed_boxes.append((tx - pad, ty - th - pad, tx + tw + pad, ty + base + pad))
+            origins.append(best_origin)
+
+        return origins
+
+    @staticmethod
+    def _build_q1_prompt(question_text: str, candidates: List[Dict]) -> str:
+        prompt = (
+            "You are selecting the best robot grasp candidate from the image.\n"
+            "Choose the single option that most likely succeeds in grasping the manipulated object.\n\n"
+            f"Question: {question_text}\n\n"
+            "Options:"
+        )
+        labels = ['A', 'B', 'C', 'D']
+        for i, cand in enumerate(candidates):
+            pos = cand.get('position', 'unknown')
+            desc = cand.get('description', f"Position at {pos}")
+            prompt += f"\n{labels[i]}. {desc}"
+        prompt += (
+            "\n\nReturn exactly one line in this format:\n"
+            "Answer: <A|B|C|D>\n"
+            "Example: Answer: B"
+        )
+        return prompt
+
     def _annotate_grasp_candidates(self, image: np.ndarray, candidates: List[Dict]) -> np.ndarray:
         """Annotate image with grasp candidates (A, B, C, D)."""
         annotated = image.copy()
         colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
         labels = ['A', 'B', 'C', 'D']
+        points: List[Tuple[int, int]] = []
 
         for i, cand in enumerate(candidates):
             pos = cand.get('position', [0, 0])
             if isinstance(pos, (list, tuple, np.ndarray)):
                 x, y = int(pos[0]), int(pos[1])
+                points.append((x, y))
                 cv2.circle(annotated, (x, y), 15, colors[i], -1)
-                cv2.putText(annotated, labels[i], (x + 20, y),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.8, colors[i], 2)
+
+        origins = self._compute_label_origins(
+            annotated.shape,
+            points,
+            labels[: len(points)],
+            font_scale=0.9,
+            thickness=2,
+            pad=7,
+        )
+        for i, (tx, ty) in enumerate(origins):
+            cv2.putText(
+                annotated,
+                labels[i],
+                (tx, ty),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.9,
+                colors[i],
+                2,
+            )
 
         return annotated
 
@@ -2151,14 +2407,23 @@ Return your answer as JSON:
                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
 
         # Draw Q keypoints (blue like MOKA)
+        q_points = [(int(x), int(y)) for y, x, _d in table_candidates]
+        q_labels = [f"Q{i}" for i in range(len(table_candidates))]
+        q_origins = self._compute_compact_label_origins(annotated.shape, q_points, q_labels)
         for i, (y, x, d) in enumerate(table_candidates):
+            _ = d
             # Outer circle (blue)
-            cv2.circle(annotated, (int(x), int(y)), 10, (255, 0, 0), -1)
+            cv2.circle(annotated, (int(x), int(y)), 10, (0, 90, 255), -1)
             # Inner circle (white)
             cv2.circle(annotated, (int(x), int(y)), 6, (255, 255, 255), -1)
             # Label
-            cv2.putText(annotated, f"Q{i}", (int(x) + 12, int(y) + 5),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 0), 2)
+            self._draw_text_with_plate(
+                annotated,
+                f"Q{i}",
+                q_origins[i],
+                font_scale=0.45,
+                color=(0, 90, 255),
+            )
 
         return annotated
 

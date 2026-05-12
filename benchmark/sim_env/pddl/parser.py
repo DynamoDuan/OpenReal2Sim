@@ -128,18 +128,31 @@ class PDDLParser:
         return domain
 
     def _parse_predicates(self, content: str) -> Dict[str, PDDLPredicate]:
-        """解析 predicates 部分"""
-        predicates = {}
-
-        # 找到 :predicates 部分
-        pred_match = re.search(r':predicates\s+([^\)]+(?:\([^\)]+\)[^\)]*)*)\s*\)', content, re.DOTALL)
-        if not pred_match:
+        """解析 predicates 部分（平衡括号截取 :predicates 块，避免嵌套 () 被截断）"""
+        predicates: Dict[str, PDDLPredicate] = {}
+        pos = content.find(":predicates")
+        if pos < 0:
             return predicates
+        # Match the opening paren of the `(:predicates ...)` s-expression, not `(Holding ...`.
+        lb = content.rfind("(", 0, pos + len(":predicates"))
+        i = lb
+        if i < 0:
+            return predicates
+        depth = 0
+        end = -1
+        for j in range(i, len(content)):
+            if content[j] == "(":
+                depth += 1
+            elif content[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+        if end < 0:
+            return predicates
+        inner = content[i + 1 : end]
 
-        pred_content = pred_match.group(1)
-
-        # 提取所有谓词定义
-        for pred_def in re.finditer(r'\(([^\)]+)\)', pred_content):
+        for pred_def in re.finditer(r"\(([^\(\)]+)\)", inner):
             parts = pred_def.group(1).split()
             if len(parts) < 1:
                 continue
@@ -147,10 +160,9 @@ class PDDLParser:
             pred_name = parts[0]
             params = []
             for param in parts[1:]:
-                # 去掉类型声明 (如 ?obj - object)
-                if '-' in param:
-                    param = param.split('-')[0].strip()
-                if param.startswith('?'):
+                if "-" in param:
+                    param = param.split("-")[0].strip()
+                if param.startswith("?"):
                     param = param[1:]
                 params.append(param)
 
@@ -186,7 +198,7 @@ class PDDLParser:
         problem_name = problem_match.group(1)
 
         # 解析 domain 名称
-        domain_match = re.search(r':domain\s+(\S+)', content)
+        domain_match = re.search(r':domain\s+([\w\-]+)', content)
         if not domain_match:
             raise ValueError("Invalid PDDL problem file: missing domain")
         domain_name = domain_match.group(1)
