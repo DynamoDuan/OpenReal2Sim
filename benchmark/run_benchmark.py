@@ -105,6 +105,7 @@ def bootstrap_manip_stack_for_benchmark_key(
     num_envs: int,
     sim_device: str,
     full_progress: bool = False,
+    headless: bool = True,
 ):
     """
     Shared Isaac stack for benchmark tasks: ``load_sim_parameters`` →
@@ -182,7 +183,7 @@ def bootstrap_manip_stack_for_benchmark_key(
         sim,
         scene,
         sim_cfgs=sim_cfgs,
-        args=argparse.Namespace(headless=True),
+        args=argparse.Namespace(headless=headless),
         out_dir=Path("output"),
         img_folder=key,
         data_dir=Path("h5py") / key,
@@ -249,6 +250,8 @@ def run_simple_pick_place(
     action_recognition_flag: bool = False,
     action_recognition_frequency: int = 0,
     action_recognition_gap_substeps: int = 12,
+    continue_after_placement_failure: bool = False,
+    headless: bool = True,
 ) -> int:
     """
     Main episode:
@@ -295,6 +298,7 @@ def run_simple_pick_place(
             num_envs=_num_envs,
             sim_device=sim_device,
             full_progress=True,
+            headless=headless,
         )
     )
 
@@ -398,6 +402,7 @@ def run_simple_pick_place(
         manip.set_robot_pose(robot_pose)
         manip.reset()
         success_num = int(manip.inference())
+        pipeline.heuristic_manip_reported_success = success_num > 0
         print(f"    [INFO] heuristic inference success_num={success_num}")
         # Q7: one frame after grasp+lift
         pipeline.capture_temporal_order_frame("post_lift")
@@ -479,18 +484,27 @@ def run_simple_pick_place(
 
         if not placement_ok:
             print("    [ERROR] Placement execution failed")
-            try:
-                pipeline.save_results(f"{key}_results.json")
-                print(
-                    f"    [INFO] Partial benchmark results saved (placement failed) -> "
-                    f"{output_dir / (key + '_results.json')}"
-                )
-            except Exception as _save_e:  # noqa: BLE001
-                print(f"    [WARN] Could not save partial results: {_save_e}")
-            return 1
+            if not continue_after_placement_failure:
+                try:
+                    pipeline.save_results(f"{key}_results.json")
+                    print(
+                        f"    [INFO] Partial benchmark results saved (placement failed) -> "
+                        f"{output_dir / (key + '_results.json')}"
+                    )
+                except Exception as _save_e:  # noqa: BLE001
+                    print(f"    [WARN] Could not save partial results: {_save_e}")
+                return 1
+            print(
+                "    [WARN] Continuing to Phase 2 for floating VQA "
+                "(--continue-after-placement-failure).",
+                flush=True,
+            )
 
         print("\n" + "=" * 70)
-        print("PHASE 2 — floating VQA after successful placement")
+        print(
+            "PHASE 2 — floating VQA after placement"
+            + ("" if placement_ok else " (placement execution failed; episode continues)")
+        )
         print("=" * 70)
         print("\n[8a] Spatial relation VQA...")
         run_spatial_relation_question(pipeline, env.scene, camera_name="camera")
@@ -542,6 +556,7 @@ def run_simple_pick_place(
             print(f"    [WARN] Could not write episode_verdict.json: {_e}")
 
         # Save results
+        pipeline.execution_history.append({"placement_execution_succeeded": placement_ok})
         pipeline.save_results(f"{key}_results.json")
 
         print("\n" + "="*70)
@@ -685,6 +700,10 @@ def main():
                 action_recognition_flag=bool(getattr(args_cli, "action_recognition", False)),
                 action_recognition_frequency=int(getattr(args_cli, "action_recognition_frequency", 0) or 0),
                 action_recognition_gap_substeps=int(getattr(args_cli, "action_recognition_gap", 12) or 12),
+                continue_after_placement_failure=bool(
+                    getattr(args_cli, "continue_after_placement_failure", False)
+                ),
+                headless=bool(getattr(args_cli, "headless", True)),
             )
         elif args_cli.task == "grasp_only":
             ret = run_grasp_only(args_cli.key, args_cli.vlm_url)
@@ -699,13 +718,31 @@ def main():
         ret = 1
 
     finally:
-        # Always close simulation app
+        # Always close simulation app (Kit shutdown can hang; cap wait then hard-exit).
         if simulation_app is not None:
-            print("\n[Cleanup] Closing simulation app...")
-            try:
-                simulation_app.close()
-            except:
-                pass
+            print("\n[Cleanup] Closing simulation app...", flush=True)
+            import os
+            import threading
+
+            _close_done = threading.Event()
+
+            def _close_app() -> None:
+                try:
+                    simulation_app.close()
+                except Exception:
+                    pass
+                finally:
+                    _close_done.set()
+
+            _t = threading.Thread(target=_close_app, daemon=True)
+            _t.start()
+            _close_timeout_s = float(os.environ.get("OPENREAL2SIM_APP_CLOSE_TIMEOUT_S", "240"))
+            if not _close_done.wait(timeout=_close_timeout_s):
+                print(
+                    f"[Cleanup] simulation_app.close() exceeded {_close_timeout_s:.0f}s; forcing exit",
+                    flush=True,
+                )
+                os._exit(ret)
 
     # Exit with proper code
     import sys

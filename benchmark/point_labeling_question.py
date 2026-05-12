@@ -14,6 +14,73 @@ import cv2
 import numpy as np
 
 
+def _compute_label_origins(
+    image_shape: tuple[int, int, int],
+    points_xy: Sequence[tuple[int, int]],
+    labels: Sequence[str],
+    *,
+    font_scale: float,
+    thickness: int,
+    pad: int = 6,
+) -> List[tuple[int, int]]:
+    """Place labels near their own points with balanced top/bottom spacing."""
+    h, w = image_shape[:2]
+    n = len(points_xy)
+    if n == 0:
+        return []
+
+    order = sorted(range(n), key=lambda i: (points_xy[i][0], points_xy[i][1]))
+    origins: List[tuple[int, int]] = [(0, 0)] * n
+    placed_boxes: List[tuple[int, int, int, int]] = []
+
+    for rank, idx in enumerate(order):
+        x, y = points_xy[idx]
+        label = labels[idx]
+        (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+
+        prefer_top = (rank % 2 == 0)
+        top_y = y - 14
+        bot_y = y + th + 16
+        x_center = x - (tw // 2)
+        # Small local nudges only, to keep each label tied to its own point.
+        nudges = [0, 6, -6, 10, -10]
+        candidates: List[tuple[int, int, int]] = []
+        primary_y = top_y if prefer_top else bot_y
+        secondary_y = bot_y if prefer_top else top_y
+        for dx in nudges:
+            candidates.append((x_center + dx, primary_y, 0))
+        for dx in nudges:
+            candidates.append((x_center + dx, secondary_y, 20))
+
+        best_origin = (
+            int(np.clip(x_center, 0, max(0, w - tw - pad))),
+            int(np.clip(primary_y, th + pad, max(th + pad, h - base - pad))),
+        )
+        best_score = float("inf")
+
+        for tx_raw, ty_raw, lane_penalty in candidates:
+            tx = int(np.clip(tx_raw, 0, max(0, w - tw - pad)))
+            ty = int(np.clip(ty_raw, th + pad, max(th + pad, h - base - pad)))
+            box = (tx - pad, ty - th - pad, tx + tw + pad, ty + base + pad)
+            overlap = 0
+            for bx0, by0, bx1, by1 in placed_boxes:
+                ix0, iy0 = max(box[0], bx0), max(box[1], by0)
+                ix1, iy1 = min(box[2], bx1), min(box[3], by1)
+                if ix1 > ix0 and iy1 > iy0:
+                    overlap += (ix1 - ix0) * (iy1 - iy0)
+            shift_penalty = abs(tx - x_center)
+            score = overlap * 1_000_000.0 + lane_penalty + shift_penalty
+            if score < best_score:
+                best_score = score
+                best_origin = (tx, ty)
+
+        tx, ty = best_origin
+        placed_boxes.append((tx - pad, ty - th - pad, tx + tw + pad, ty + base + pad))
+        origins[idx] = best_origin
+
+    return origins
+
+
 def farthest_point_sample(points_xy: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:
     """FPS in pixel space. ``points_xy`` shape [N, 2] with columns (x, y)."""
     n = points_xy.shape[0]
@@ -111,14 +178,43 @@ def sample_mask_point_candidates(
 
 def annotate_q5_points(rgb: np.ndarray, candidates: Sequence[Dict[str, Any]]) -> np.ndarray:
     img = rgb.copy()
-    for c in candidates:
+    labels = [str(c["label"]) for c in candidates]
+    points = [(int(c["pixel_coords"][0]), int(c["pixel_coords"][1])) for c in candidates]
+    label_origins = _compute_label_origins(
+        img.shape,
+        points,
+        labels,
+        font_scale=0.85,
+        thickness=2,
+        pad=6,
+    )
+    for c, (tx, ty) in zip(candidates, label_origins):
         x, y = c["pixel_coords"]
         label = str(c["label"])
         color = (255, 255, 0)
         cv2.circle(img, (x, y), 10, color, 3)
         cv2.circle(img, (x, y), 3, color, -1)
-        cv2.putText(img, label, (x + 10, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+        cv2.putText(img, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.85, color, 2)
     return img
+
+
+def build_q5_prompt(question: str, labels: Sequence[str]) -> str:
+    return (
+        "You are given an RGB image with labeled pixel candidates.\n"
+        "Select every label that lies on the manipulated object.\n\n"
+        f"Question: {question}\n"
+        f"Candidate labels: {', '.join(labels)}\n\n"
+        "Output format requirements:\n"
+        "- Use only labels from the candidate list\n"
+        "- Use uppercase letters\n"
+        "- Sort labels alphabetically\n"
+        "- Comma-separated, no spaces\n"
+        "- If none are valid, return NONE\n\n"
+        "Return exactly one line:\n"
+        "Answer: <labels or NONE>\n"
+        "Example 1: Answer: A,C\n"
+        "Example 2: Answer: NONE"
+    )
 
 
 def parse_q5_multi_labels(response: str, valid_labels: Sequence[str]) -> List[str]:
@@ -175,13 +271,7 @@ def run_point_labeling_question(
     gt_labels = [str(c["label"]) for c in candidates if bool(c["on_manipulated_object"])]
     oname = object_name_from_task_config(key, task_config)
     question = f"Which points are on the manipulated object ({oname})?"
-    prompt = (
-        f"Question: {question}\n\n"
-        f"Candidate labels: {', '.join(labels)}\n\n"
-        "Please return all correct labels as uppercase letters separated by commas.\n"
-        "Example format: A,C,E\n\n"
-        "Answer:"
-    )
+    prompt = build_q5_prompt(question, labels)
 
     try:
         response = pipeline._query_vlm(annotated, prompt)  # noqa: SLF001

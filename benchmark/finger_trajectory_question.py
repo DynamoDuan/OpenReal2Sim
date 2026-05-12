@@ -447,7 +447,9 @@ def run_finger_trajectory_question(
         "the hand actually moved while manipulating the object.\n\n"
         "Study the hand's motion in the right panels, then decide which trajectory "
         f"in the left panel — {', '.join(labels)} — matches that observed motion.\n\n"
-        "Answer with a single letter only."
+        "Return exactly one line in this format:\n"
+        "Answer: <A|B|C|D>\n"
+        "Example: Answer: C"
     )
 
     try:
