@@ -11,7 +11,10 @@ from typing import Dict, Any
 
 def get_openreal2sim_root() -> Path:
     """Get the root directory of OpenReal2Sim project."""
-    return Path("/home/peiqiduan/OpenReal2Sim")
+    env_root = Path(str(Path.cwd()))
+    if (env_root / "benchmark").exists() and (env_root / "openreal2sim").exists():
+        return env_root
+    return Path(__file__).resolve().parents[3]
 
 
 def resolve_docker_paths_in_scene_dict(scene_dict: Dict[str, Any], base_dir: Path, key: str = "") -> None:
@@ -22,40 +25,48 @@ def resolve_docker_paths_in_scene_dict(scene_dict: Dict[str, Any], base_dir: Pat
         if key_name == "background":
             for path_key in ["usd", "registered"]:
                 if path_key in scene_dict[key_name]:
-                    scene_dict[key_name][path_key] = resolve_docker_path(scene_dict[key_name][path_key], key)
+                    scene_dict[key_name][path_key] = resolve_docker_path(
+                        scene_dict[key_name][path_key], base_dir, key
+                    )
         elif key_name == "objects":
             for obj_id, obj in scene_dict[key_name].items():
                 for path_key in ["usd", "optimized"]:
                     if path_key in obj:
-                        obj[path_key] = resolve_docker_path(obj[path_key], key)
+                        obj[path_key] = resolve_docker_path(obj[path_key], base_dir, key)
 
 
-def resolve_docker_path(path_str: str, key: str = "") -> str:
+def resolve_docker_path(path_str: str, base_dir: Path, key: str = "") -> str:
     """Convert docker path to local path with proper file mapping."""
     if not isinstance(path_str, str):
         return path_str
 
-    # Convert docker /data/peiqiduan/ to /home/peiqiduan/
-    if path_str.startswith("/data/peiqiduan/"):
-        path_str = path_str.replace("/data/peiqiduan/", "/home/peiqiduan/")
+    root = base_dir.resolve()
+    path = path_str
 
-    # Map outputs paths to tasks paths where files actually exist
-    if "/outputs/" in path_str and key:
-        # Extract the relative path after outputs/{key}/simulation/
-        parts = path_str.split(f"/outputs/{key}/simulation/")
+    # Normalize absolute paths from other machines/checkouts into this repository root.
+    for marker in ("/OpenReal2Sim/", "/VLM/"):
+        if marker in path:
+            rel = path.split(marker, 1)[1]
+            path = str(root / rel)
+            break
+
+    if path.startswith("/app/"):
+        path = str(root / path.removeprefix("/app/"))
+
+    # Map outputs paths to tasks paths where files actually exist.
+    if "/outputs/" in path and key:
+        parts = path.split(f"/outputs/{key}/simulation/")
         if len(parts) > 1:
-            filename = parts[1].split("/")[-1]  # Get just the filename
-            # Map to tasks folder
+            filename = parts[1].split("/")[-1]
             if "background" in filename.lower():
-                path_str = f"/home/peiqiduan/OpenReal2Sim/tasks/{key}/background.usd"
+                path = str(root / "tasks" / key / "background.usd")
             elif "signholder" in filename.lower() or "1_signholder" in filename.lower():
-                path_str = f"/home/peiqiduan/OpenReal2Sim/tasks/{key}/1_signholder_optimized.usd"
+                path = str(root / "tasks" / key / "1_signholder_optimized.usd")
             else:
-                # Keep as is but check if it exists
-                if not Path(path_str).exists():
-                    path_str = f"/home/peiqiduan/OpenReal2Sim/tasks/{key}/{filename}"
+                if not Path(path).exists():
+                    path = str(root / "tasks" / key / filename)
 
-    return path_str
+    return path
 
 
 def load_sim_parameters(base_dir: Path, key: str) -> Dict[str, Any]:
@@ -110,30 +121,48 @@ def load_sim_parameters(base_dir: Path, key: str) -> Dict[str, Any]:
     else:
         robot_pose = [0.5, 0.0, 0.08, 0.5, 0.0, 0.0, 0.866]
 
+    robot_usd_candidates = [
+        base_dir / "third_party" / "IsaacLab" / "source" / "isaaclab_assets" / "models" / "robots" / "franka" / "franka.usd",
+        Path("/opt/IsaacLab/source/isaaclab_assets/models/robots/franka/franka.usd"),
+    ]
+    robot_usd_path = next((str(p) for p in robot_usd_candidates if p.exists()), str(robot_usd_candidates[-1]))
+
     robot_cfg = {
         "robot_pose": robot_pose,
         "robot_cfg_list": [
             {"position": robot_pose[:3], "rotation": robot_pose[3:7]}
         ],
-        "robot_usd_path": "/home/peiqiduan/OpenReal2Sim/third_party/IsaacLab/source/isaaclab_assets/models/robots/franka/franka.usd",
+        "robot_usd_path": robot_usd_path,
     }
 
     # Demo cfg
-    # Get manipulated-object assets from scene dict, falling back to legacy object 1.
     manip_object_id = str(scene_dict.get("manipulated_oid", "1"))
-    obj_data = scene_dict.get("objects", {}).get(manip_object_id, {})
+    objects_dict = scene_dict.get("objects", {})
+    obj_data = objects_dict.get(manip_object_id, {}) or objects_dict.get(str(manip_object_id), {})
+
+    # Prefer object-specific grasp/traj metadata from scene.json.
     grasp_path_in_scene = obj_data.get("grasps", "")
     if grasp_path_in_scene:
-        # Convert docker path to local path
-        grasp_path = grasp_path_in_scene.replace("/app/outputs/", "/home/peiqiduan/OpenReal2Sim/outputs/")
+        grasp_path = resolve_docker_path(grasp_path_in_scene, base_dir, key)
     else:
-        grasp_path = f"/home/peiqiduan/OpenReal2Sim/outputs/{key}/grasps/{manip_object_id}_grasp.npz"
+        grasp_path = str(base_dir / "outputs" / key / "grasps" / f"{manip_object_id}_grasp.npz")
 
-    traj_path_in_scene = obj_data.get("final_trajs", "")
-    if traj_path_in_scene:
-        traj_path = traj_path_in_scene.replace("/app/outputs/", "/home/peiqiduan/OpenReal2Sim/outputs/")
-    else:
-        traj_path = f"/home/peiqiduan/OpenReal2Sim/outputs/{key}/simulation/{manip_object_id}_final_traj.npy"
+    traj_key = scene_dict.get("traj_key", "fdpose_trajs")
+    traj_candidates = [
+        obj_data.get("final_trajs"),
+        obj_data.get(traj_key),
+        obj_data.get("fdpose_trajs_recomputed"),
+        obj_data.get("fdpose_trajs"),
+        str(base_dir / "outputs" / key / "simulation" / f"{manip_object_id}_final_traj.npy"),
+    ]
+    traj_path = ""
+    for candidate in traj_candidates:
+        if not candidate:
+            continue
+        resolved = resolve_docker_path(str(candidate), base_dir, key)
+        traj_path = resolved
+        if Path(resolved).exists():
+            break
 
     demo_cfg = {
         "manip_object_id": manip_object_id,
