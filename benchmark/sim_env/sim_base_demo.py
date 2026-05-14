@@ -936,12 +936,40 @@ class BaseSimulator:
         gripper_open: bool = True,
         record: bool = True,
     ) -> torch.Tensor:
+        """
+        Cartesian move via motion planning (optional) or differential IK.
+
+        Args:
+            position: [B,3] or [3] — desired EE position in **Isaac sim world** frame.
+            quaternion: [B,4] or [4] wxyz — desired EE orientation in **world** frame.
+
+        Note:
+            CuRobo ``MotionGen`` in this project is configured so Cartesian goals match
+            ``Pose`` in **sim world** (same convention as ``get_ee_pose``). Differential
+            IK internally converts world targets to the robot base frame.
+        """
+        position, quaternion = self._ensure_batch_pose(position, quaternion)
         if self.enable_motion_planning:
-            return self.move_to_motion_planning(
+            out = self.move_to_motion_planning(
                 position, quaternion, gripper_open=gripper_open
             )
+            if isinstance(out, tuple) and len(out) == 2:
+                _jp, _ok = out
+                if isinstance(_ok, torch.Tensor) and bool(torch.any(_ok == False)):
+                    print(
+                        "[WARN] Motion planning unsuccessful; "
+                        "falling back to differential IK."
+                    )
+                    return self.move_to_ik(
+                        position,
+                        quaternion,
+                        steps=1000,
+                        gripper_open=gripper_open,
+                        record=record,
+                    )
+            return out
         return self.move_to_ik(
-            position, quaternion, gripper_open=gripper_open,
+            position, quaternion, gripper_open=gripper_open, record=record
         )
 
     @timed("BaseSimulator.move_to_ik_overlay")
@@ -952,6 +980,9 @@ class BaseSimulator:
         steps: int = 50,
         gripper_open: bool = True,
         record: bool = True,
+        *,
+        pos_tolerance_m: float | None = None,
+        ori_tolerance_rad: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Same contract as ``move_to_ik`` but drives ``diff_ik_controller_overlay``.
@@ -966,6 +997,8 @@ class BaseSimulator:
             steps=steps,
             gripper_open=gripper_open,
             record=record,
+            pos_tolerance_m=pos_tolerance_m,
+            ori_tolerance_rad=ori_tolerance_rad,
         )
 
     @timed("BaseSimulator.move_to_ik")
@@ -976,6 +1009,9 @@ class BaseSimulator:
         steps: int = 50,
         gripper_open: bool = True,
         record: bool = True,
+        *,
+        pos_tolerance_m: float | None = None,
+        ori_tolerance_rad: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Cartesian space control: Move the end effector to the desired position and orientation using inverse kinematics.
@@ -994,6 +1030,8 @@ class BaseSimulator:
             steps=steps,
             gripper_open=gripper_open,
             record=record,
+            pos_tolerance_m=pos_tolerance_m,
+            ori_tolerance_rad=ori_tolerance_rad,
         )
 
     def _move_to_ik_impl(
@@ -1005,26 +1043,40 @@ class BaseSimulator:
         steps: int = 50,
         gripper_open: bool = True,
         record: bool = True,
+        pos_tolerance_m: float | None = None,
+        ori_tolerance_rad: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """World-frame Cartesian goal → differential IK in robot base frame."""
         position, quaternion = self._ensure_batch_pose(position, quaternion)
-        ee_goals = torch.cat([position, quaternion], dim=1).to(self.sim.device).float()
         ik_controller.reset()
-        ik_controller.set_command(ee_goals)
 
-        pos_tol = 3e-3
-        ori_tol = 3.0 * np.pi / 180.0
+        pos_tol = float(pos_tolerance_m) if pos_tolerance_m is not None else 3e-3
+        ori_tol = (
+            float(ori_tolerance_rad)
+            if ori_tolerance_rad is not None
+            else 3.0 * np.pi / 180.0
+        )
         max_steps = int(steps) if steps is not None and steps > 0 else 10_000
 
         joint_pos_des: Optional[torch.Tensor] = None
         done = torch.zeros(self.scene.num_envs, dtype=torch.bool, device=self.sim.device)
         for step_idx in range(max_steps):
+            root_pose_w = self.robot.data.root_state_w[:, 0:7]
+            pos_cmd_b, quat_cmd_b = subtract_frame_transforms(
+                root_pose_w[:, 0:3],
+                root_pose_w[:, 3:7],
+                position,
+                quaternion,
+            )
+            ee_goals = torch.cat([pos_cmd_b, quat_cmd_b], dim=1).to(self.sim.device).float()
+            if step_idx == 0:
+                ik_controller.set_command(ee_goals)
             jacobian = self.robot.root_physx_view.get_jacobians()[
                 :, self.ee_jacobi_idx, :, self.robot_entity_cfg.joint_ids
             ]
             ee_pose_w = self.robot.data.body_state_w[
                 :, self.robot_entity_cfg.body_ids[0], 0:7
             ]
-            root_pose_w = self.robot.data.root_state_w[:, 0:7]
             joint_pos = self.robot.data.joint_pos[:, self.robot_entity_cfg.joint_ids]
 
             ee_pos_b, ee_quat_b = subtract_frame_transforms(
@@ -1047,11 +1099,8 @@ class BaseSimulator:
             obs = self.get_observation(gripper_open=gripper_open)
             self.record_data(obs)
 
-            des_pos_b, des_quat_b = subtract_frame_transforms(
-                root_pose_w[:, 0:3], root_pose_w[:, 3:7], position, quaternion
-            )
-            pos_err = torch.norm(des_pos_b - ee_pos_b, dim=1)
-            dot = torch.sum(des_quat_b * ee_quat_b, dim=1).abs().clamp(-1.0, 1.0)
+            pos_err = torch.norm(pos_cmd_b - ee_pos_b, dim=1)
+            dot = torch.sum(quat_cmd_b * ee_quat_b, dim=1).abs().clamp(-1.0, 1.0)
             ori_err = 2.0 * torch.acos(dot)
             done = (pos_err <= pos_tol) & (ori_err <= ori_tol)
             if bool(torch.all(done)):
@@ -1059,6 +1108,14 @@ class BaseSimulator:
 
         success = done.clone()
         assert joint_pos_des is not None
+        if max_steps > 0 and not bool(torch.all(success)):
+            print(
+                "[WARN] IK stopped before convergence: "
+                f"pos_err_max={float(torch.max(pos_err).item()):.4f}m "
+                f"(tol={pos_tol:.4f}), "
+                f"ori_err_max_deg={float(torch.rad2deg(torch.max(ori_err)).item()):.2f} "
+                f"(tol_deg={float(np.rad2deg(ori_tol)):.2f}), steps={step_idx + 1}/{max_steps}"
+            )
         return joint_pos_des, success
 
     # ---------- Robot Waiting ----------

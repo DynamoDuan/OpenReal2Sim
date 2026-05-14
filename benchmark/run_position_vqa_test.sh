@@ -1,6 +1,9 @@
 #!/bin/bash
 # 使用issaclab环境运行位置VQA测试
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 # 首先激活conda环境
 echo "激活issaclab conda环境..."
 conda activate issaclab
@@ -15,6 +18,6 @@ fi
 echo "使用issaclab环境运行测试..."
 
 # 运行测试脚本
-python /home/peiqiduan/OpenReal2Sim/benchmark/test_position_vqa_video00210.py --headless "$@"
+python "$REPO_ROOT/benchmark/test_position_vqa_video00210.py" --headless "$@"
 
 exit $?

@@ -1,9 +1,12 @@
 #!/bin/bash
 # 监控位置VQA测试进度
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 TEST_PID=$1
 LOG_FILE="/tmp/position_vqa_test_output.log"
-RESULTS_FILE="/home/peiqiduan/OpenReal2Sim/benchmark/output/video_00210/position_vqa_test_results.json"
+RESULTS_FILE="$SCRIPT_DIR/output/video_00210/position_vqa_test_results.json"
+QUESTIONS_FILE="$SCRIPT_DIR/output/video_00210/position_vqa_questions.txt"
 
 echo "监控测试进程 $TEST_PID..."
 echo "日志文件: $LOG_FILE"
@@ -51,4 +54,4 @@ else
 fi
 
 echo ""
-echo "详细问题列表保存在: /home/peiqiduan/OpenReal2Sim/benchmark/output/video_00210/position_vqa_questions.txt"
+echo "详细问题列表保存在: $QUESTIONS_FILE"
