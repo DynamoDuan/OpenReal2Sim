@@ -33,10 +33,6 @@ import cv2
 from PIL import Image
 from io import BytesIO
 
-# IsaacLab imports
-from isaaclab.utils.math import subtract_frame_transforms
-
-# Add paths: always use this repo's ``benchmark/sim_env`` (VLM layout), not a host-specific clone path.
 _VLM_ROOT = Path(__file__).resolve().parents[2]
 sim_env_dir = _VLM_ROOT / "benchmark" / "sim_env"
 sys.path.insert(0, str(sim_env_dir))
@@ -135,6 +131,11 @@ class BenchmarkPipeline:
         # Forward dynamics: inline VQA when ``forward_dynamics_flag`` is set (CLI ``--forward-dynamics``).
         self.forward_dynamics_flag: bool = False
         self.forward_dynamics_task_description: str = ""
+
+        # Scene JSON object id for the rigid body we manipulate (``demo_cfg.manip_object_id``).
+        self._manip_object_id_str: str = str(
+            self.sim_cfgs.get("demo_cfg", {}).get("manip_object_id", "1")
+        )
 
         # Set true after ``HeuristicManipulation.inference()`` when the stack reports success.
         # Elongated tools can fail geometry-based hold checks while still being grasped.
@@ -316,6 +317,365 @@ class BenchmarkPipeline:
         """Get current object pose (position only) using center of mass."""
         return self.object_prim.data.root_com_pos_w[0, :3].cpu().numpy().copy()
 
+    def _manip_physx_prim_path_str(self) -> str | None:
+        """Resolved prim path for the manipulated rigid body (for Replicator ``idToLabels`` matching)."""
+        try:
+            op = self.object_prim
+            if op is None:
+                return None
+            rv = getattr(op, "root_physx_view", None)
+            if rv is not None:
+                pps = getattr(rv, "prim_paths", None)
+                if pps is not None and len(pps) > 0:
+                    return str(pps[0])
+            cfg = getattr(op, "cfg", None)
+            pp = getattr(cfg, "prim_path", None) if cfg is not None else None
+            if pp:
+                return str(pp)
+        except Exception:
+            return None
+        return None
+
+    def _seg_instance_pixel_count(self, id_val: Any, segmask_2d: np.ndarray) -> int:
+        """Count pixels for ``id_val`` in the raw instance segmentation buffer (handles int/str ids)."""
+        if segmask_2d.size == 0:
+            return 0
+        for v in (
+            id_val,
+            int(id_val) if isinstance(id_val, str) and str(id_val).lstrip("-").isdigit() else id_val,
+        ):
+            try:
+                c = int(np.count_nonzero(segmask_2d == v))
+            except Exception:
+                continue
+            if c > 0:
+                return c
+        try:
+            return int(np.count_nonzero(segmask_2d == int(id_val)))
+        except Exception:
+            return 0
+
+    def _manipulated_object_label_match(self, label_info: Any) -> bool:
+        """True if Replicator label info refers to the manipulated rigid body (prim path / object_NN)."""
+        import re
+
+        try:
+            from benchmark.sim_env.sim_env_factory_demo import get_prim_name_from_oid
+
+            prim = get_prim_name_from_oid(self._manip_object_id_str)
+            idx = int(prim.split("_")[1])
+        except Exception:
+            return False
+
+        def _blob(li: Any) -> str:
+            if isinstance(li, dict):
+                return " ".join(str(v) for v in li.values()).lower()
+            return str(li).lower()
+
+        b = _blob(label_info)
+        if not b.strip():
+            return False
+        tok = f"object_{idx:02d}"
+        if re.search(rf"(?<![0-9]){re.escape(tok)}(?![0-9])", b):
+            return True
+        try:
+            pp = self._manip_physx_prim_path_str()
+            if pp and pp.lower() in b:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _resolve_manip_instance_for_seg(
+        self, id_to_labels: dict | None, segmask_2d: np.ndarray, env_id: int
+    ) -> Any | None:
+        """
+        Resolve idToLabels → numeric instance id that **exists in the instance buffer**.
+
+        Isaac sometimes lists metadata keys that do not match segmentation pixel values; picking
+        an unused key yields an empty mask and a wrong ``best_u`` fallback (wrong object).
+        """
+        if not id_to_labels or segmask_2d.size == 0:
+            return None
+
+        e = int(env_id)
+
+        pri = self._pick_manip_instance_id_from_id_to_labels(id_to_labels)
+        if pri is not None and self._seg_instance_pixel_count(pri, segmask_2d) > 0:
+            return pri
+
+        for id_val, lab in id_to_labels.items():
+            if not self._manipulated_object_label_match(lab):
+                continue
+            c = self._seg_instance_pixel_count(id_val, segmask_2d)
+            if c > 0:
+                print(
+                    "[INFO] Segmentation: using idToLabels entry whose label matches the manip prim "
+                    f"with buffer id={id_val!r} (n={c} px).",
+                    flush=True,
+                )
+                return id_val
+
+        try:
+            obj_pos = self.get_object_pose()
+            obj_cam = self._world_to_camera(obj_pos)
+            if obj_cam[2] < -1e-6:
+                IM = self.camera.data.intrinsic_matrices
+                im = IM[e] if IM.shape[0] > e else IM[0]
+                fx, fy = im[0, 0].item(), im[1, 1].item()
+                cx, cy = im[0, 2].item(), im[1, 2].item()
+                zc = float(obj_cam[2])
+                obj_u = float(fx * (obj_cam[0] / (-zc)) + cx)
+                obj_v = float(cy - fy * (obj_cam[1] / (-zc)))
+                h, w = segmask_2d.shape[:2]
+                px = int(np.clip(round(obj_u), 0, w - 1))
+                py = int(np.clip(round(obj_v), 0, h - 1))
+                for dy in range(-3, 4):
+                    for dx in range(-3, 4):
+                        yy, xx = py + dy, px + dx
+                        if yy < 0 or yy >= h or xx < 0 or xx >= w:
+                            continue
+                        rid = int(segmask_2d[yy, xx])
+                        if rid == 0:
+                            continue
+                        lab = id_to_labels.get(rid)
+                        if lab is None:
+                            lab = id_to_labels.get(str(rid))
+                        if lab is not None and self._manipulated_object_label_match(lab):
+                            n = self._seg_instance_pixel_count(rid, segmask_2d)
+                            print(
+                                "[INFO] Segmentation: resolved instance id from projected COM window "
+                                f"id={rid!r} (n={n} px).",
+                                flush=True,
+                            )
+                            return rid
+        except Exception as ex:
+            print(f"[WARN] Segmentation: projected-COM instance resolve failed: {ex}", flush=True)
+
+        return pri
+
+    def _pick_manip_instance_id_from_id_to_labels(self, id_to_labels: dict) -> Any | None:
+        """
+        Resolve Replicator ``idToLabels`` key for the **manipulated** object prim.
+
+        The previous heuristic took the first label containing ``"object"``, which picks
+        ``object_00`` when the task manipulates ``object_01`` (multi-object scenes).
+        """
+        import re
+
+        if not id_to_labels:
+            return None
+        try:
+            from benchmark.sim_env.sim_env_factory_demo import get_prim_name_from_oid
+
+            prim_name = get_prim_name_from_oid(self._manip_object_id_str)
+            prim_token = prim_name.lower()
+            manip_index = int(prim_name.split("_")[1])
+        except Exception:
+            prim_token = None
+            manip_index = None
+
+        def _label_text(label_info: Any) -> str:
+            if isinstance(label_info, dict):
+                return str(
+                    label_info.get("label")
+                    or label_info.get("class")
+                    or label_info.get("name")
+                    or ""
+                )
+            return str(label_info)
+
+        def _full_label_blob(label_info: Any) -> str:
+            if isinstance(label_info, dict):
+                return " ".join(str(v) for v in label_info.values()).lower()
+            return str(label_info).lower()
+
+        try:
+            phys_path = self._manip_physx_prim_path_str()
+        except Exception:
+            phys_path = None
+        if phys_path:
+            pl = phys_path.lower()
+            tail = pl.rstrip("/").split("/")[-1]
+            for id_val, label_info in id_to_labels.items():
+                blob = _full_label_blob(label_info)
+                if not blob.strip():
+                    continue
+                if pl in blob:
+                    return id_val
+                if tail and re.match(r"^object_\d+$", tail) and tail in blob:
+                    return id_val
+
+        if prim_token:
+            for id_val, label_info in id_to_labels.items():
+                low = _label_text(label_info).lower()
+                if prim_token in low or low.endswith(prim_token):
+                    return id_val
+            for id_val, label_info in id_to_labels.items():
+                if not isinstance(label_info, dict):
+                    continue
+                for k in ("primPath", "path", "usdPath", "prim_path"):
+                    p = str(label_info.get(k, "")).lower()
+                    if p and prim_token in p:
+                        return id_val
+
+        if manip_index is not None:
+            for id_val, label_info in id_to_labels.items():
+                low = _label_text(label_info).lower()
+                m = re.search(r"object_(\d+)", low)
+                if m and int(m.group(1)) == manip_index:
+                    return id_val
+            for id_val, label_info in id_to_labels.items():
+                blob = _full_label_blob(label_info)
+                allm = list(re.finditer(r"object_(\d+)", blob))
+                for m in reversed(allm):
+                    if int(m.group(1)) == manip_index:
+                        return id_val
+
+        try:
+            oid_i = int(str(self._manip_object_id_str).strip())
+        except Exception:
+            oid_i = None
+        if oid_i is not None:
+            tok = f"object_{oid_i:02d}"
+            for id_val, label_info in id_to_labels.items():
+                blob = _full_label_blob(label_info)
+                if tok in blob:
+                    return id_val
+            alt_tok = f"object_{oid_i}"
+            if alt_tok != tok:
+                for id_val, label_info in id_to_labels.items():
+                    blob = _full_label_blob(label_info)
+                    if alt_tok in blob:
+                        return id_val
+
+        return None
+
+    def _object_index_from_label_info(self, label_info: Any) -> int | None:
+        """Return Isaac scene-index ``NN`` from ``object_NN`` in label/path text, else None."""
+        import re
+
+        def _gather_text(li: Any) -> str:
+            if isinstance(li, dict):
+                parts = []
+                for k in ("label", "class", "name", "primPath", "path", "usdPath", "prim_path"):
+                    v = li.get(k)
+                    if v is not None:
+                        parts.append(str(v))
+                return " ".join(parts).lower()
+            return str(li).lower()
+
+        low = _gather_text(label_info)
+        if not low.strip():
+            return None
+        m = None
+        for pat in (
+            r"object_(\d+)",
+            r"/object_(\d+)",
+        ):
+            m = re.search(pat, low)
+            if m:
+                break
+        return int(m.group(1)) if m else None
+
+    def _pick_compact_manip_instance_id(self, id_to_labels: dict, segmask_2d: np.ndarray) -> Any | None:
+        """
+        When the manipulated id blankets the frame (table/background fused), pick another
+        Replicator instance id whose mask is compact.
+
+        For multi-object scenes the manipulated body can be tiny (pen) while another
+        object (remote) is ~5k px. We must **never** fall back to a non-manipulated
+        ``object_*`` when the manipulated prim is known: the previous logic used ``>=300`` px
+        and then ``best_any``, which wrongly selected the remote over the pen.
+
+        Uses tiered pixel floors (300 → … → 22) scoped **only** to Replicator ids whose
+        label resolves to the manipulated rigid body via the same logic as
+        ``_pick_manip_instance_id_from_id_to_labels`` (handles ``object_01`` vs ``object_02``
+        naming mismatches between prim slots and task ``manipulated_oid`` paths).
+        """
+        import re
+
+        if not id_to_labels or segmask_2d.size == 0:
+            return None
+        pix = int(segmask_2d.shape[0] * segmask_2d.shape[1])
+        try:
+            from benchmark.sim_env.sim_env_factory_demo import get_prim_name_from_oid
+
+            manip_prim = get_prim_name_from_oid(self._manip_object_id_str)
+        except Exception:
+            manip_prim = None
+
+        upper = max(320, min(int(0.34 * pix), pix))
+
+        def _seg_count_for_id(id_val: Any) -> int:
+            for v in (id_val, int(id_val) if isinstance(id_val, str) and str(id_val).strip("-").isdigit() else id_val):
+                try:
+                    c = int(np.count_nonzero(segmask_2d == v))
+                except Exception:
+                    continue
+                if c > 0:
+                    return c
+            try:
+                return int(np.count_nonzero(segmask_2d == int(id_val)))
+            except Exception:
+                return 0
+
+        def _lbl(li: Any) -> str:
+            if isinstance(li, dict):
+                return str(li.get("label") or li.get("class") or li.get("name") or "")
+            return str(li)
+
+        if manip_prim is not None:
+            anchor = self._resolve_manip_instance_for_seg(id_to_labels, segmask_2d, 0)
+            if anchor is None:
+                print(
+                    "[WARN] Segmentation: could not resolve manip instance id from idToLabels.",
+                    flush=True,
+                )
+                return None
+            for n_floor in (300, 200, 150, 120, 100, 80, 65, 50, 40, 35, 28, 22, 18, 15, 12, 10, 8):
+                n = _seg_count_for_id(anchor)
+                if n_floor <= n <= upper:
+                    print(
+                        "[INFO] Segmentation: resolved compact manipulated "
+                        f"{manip_prim} instance id={anchor!r} (n={n}, floor={n_floor}).",
+                        flush=True,
+                    )
+                    return anchor
+            n_all = _seg_count_for_id(anchor)
+            if n_all > 0:
+                print(
+                    "[INFO] Segmentation: using resolved manip id="
+                    f"{anchor!r} (n={n_all}px) outside compact band "
+                    f"[8,{upper}] — fused / low-contrast mask; transform check may still apply.",
+                    flush=True,
+                )
+                return anchor
+            print(
+                "[WARN] Segmentation: no pixels for resolved manip id="
+                f"{anchor!r} ({manip_prim}) in instance buffer.",
+                flush=True,
+            )
+            return None
+
+        # Degraded mode: manipulated prim unknown — keep conservative mid-blob heuristic.
+        best_any = None
+        best_n_any = 10**9
+        for id_val, label_info in id_to_labels.items():
+            low = _lbl(label_info).lower()
+            if any(x in low for x in ("robot", "ground", "background")):
+                continue
+            if "object" not in low and re.search(r"object_\d+", low) is None:
+                continue
+            n = _seg_count_for_id(id_val)
+            if n < 300 or n >= int(0.34 * pix):
+                continue
+            if n < best_n_any:
+                best_n_any = n
+                best_any = id_val
+
+        return best_any
+
     def get_camera_data(self, env_id: int = 0) -> Dict[str, np.ndarray]:
         """
         Get camera data (RGB, depth, segmentation).
@@ -355,6 +715,7 @@ class BenchmarkPipeline:
 
                 # Get object instance ID from camera info (must index **this** env when B>1).
                 obj_id = None
+                id_to_labels = None
                 if hasattr(self.camera, "data") and getattr(self.camera.data, "info", None) is not None:
                     info = self.camera.data.info
                     env_info = None
@@ -368,49 +729,107 @@ class BenchmarkPipeline:
                         and "idToLabels" in env_info[seg_key]
                     ):
                         id_to_labels = env_info[seg_key]["idToLabels"]
-                        for id_val, label_info in id_to_labels.items():
-                            label = (
-                                label_info.get("label", "unknown")
-                                if isinstance(label_info, dict)
-                                else str(label_info)
+                        obj_id = self._resolve_manip_instance_for_seg(
+                            id_to_labels, segmask_2d, e
+                        )
+                        if obj_id is None:
+                            print(
+                                "[WARN] Segmentation: could not map manip_object_id="
+                                f"{self._manip_object_id_str} to idToLabels; "
+                                "using largest instance heuristic (may be wrong in multi-object scenes).",
+                                flush=True,
                             )
-                            low = str(label).lower()
-                            if (
-                                ("object_00" in low or "object" in low)
-                                and "robot" not in low
-                                and "background" not in low
-                            ):
-                                obj_id = id_val
-                                break
 
                 # Use the object ID we found
                 segmask = np.zeros((segmask_2d.shape[0], segmask_2d.shape[1]), dtype=np.uint8)
+
                 if obj_id is not None:
-                    segmask = (segmask_2d == obj_id).astype(np.uint8)
-                    if int(np.count_nonzero(segmask)) == 0:
-                        # id/dtype mismatch across numpy vs USD (e.g. str vs int keys)
+                    _casts = [obj_id]
+                    try:
+                        _casts.append(int(obj_id))
+                    except (TypeError, ValueError):
+                        pass
+                    for _cast in _casts:
                         try:
-                            oid = int(obj_id)
-                        except (TypeError, ValueError):
-                            oid = obj_id
-                        segmask = (segmask_2d == oid).astype(np.uint8)
-                if int(np.count_nonzero(segmask)) == 0:
-                    # Heuristic: largest non-zero instance id region (same idea as ``test_q1_generator``).
-                    uniq, counts = np.unique(segmask_2d, return_counts=True)
-                    best_c = -1
-                    best_u = None
-                    for u, c in zip(uniq, counts):
-                        if int(u) == 0:
+                            segmask = (segmask_2d == _cast).astype(np.uint8)
+                        except Exception:
                             continue
-                        if int(c) > best_c:
-                            best_c = int(c)
-                            best_u = u
-                    if best_u is not None:
-                        segmask = (segmask_2d == best_u).astype(np.uint8)
-                        obj_id = best_u
-                    else:
-                        print(f"[WARNING] Object ID not found in segmentation (env_id={e})!")
-                        segmask = np.zeros((segmask_2d.shape[0], segmask_2d.shape[1]), dtype=np.uint8)
+                        if int(np.count_nonzero(segmask)) > 0:
+                            obj_id = _cast
+                            break
+
+                pix = int(segmask_2d.shape[0] * segmask_2d.shape[1])
+                if (
+                    obj_id is not None
+                    and pix > 0
+                    and int(np.count_nonzero(segmask)) > int(0.36 * pix)
+                    and id_to_labels is not None
+                ):
+                    alt = self._pick_compact_manip_instance_id(id_to_labels, segmask_2d)
+                    if alt is not None:
+                        for _cast in (alt, int(alt) if isinstance(alt, str) and alt.lstrip("-").isdigit() else alt):
+                            try:
+                                m = (segmask_2d == _cast).astype(np.uint8)
+                            except Exception:
+                                continue
+                            cn = int(np.count_nonzero(m))
+                            if cn > 0:
+                                segmask = m
+                                obj_id = _cast
+                                print(
+                                    "[INFO] Segmentation: replaced near-full-frame mask with "
+                                    f"manip instance id={obj_id!r} (n={cn}).",
+                                    flush=True,
+                                )
+                                break
+
+                if int(np.count_nonzero(segmask)) == 0:
+                    # Prefer the manipulated prim's instance id (may be <300 px, e.g. pen)
+                    # before falling back to "largest mid blob" (often the wrong object).
+                    if id_to_labels is not None:
+                        alt0 = self._pick_compact_manip_instance_id(id_to_labels, segmask_2d)
+                        if alt0 is not None:
+                            for _cast in (
+                                alt0,
+                                int(alt0) if isinstance(alt0, str) and alt0.lstrip("-").isdigit() else alt0,
+                            ):
+                                try:
+                                    m0 = (segmask_2d == _cast).astype(np.uint8)
+                                except Exception:
+                                    continue
+                                c0 = int(np.count_nonzero(m0))
+                                if c0 > 0:
+                                    segmask = m0
+                                    obj_id = _cast
+                                    print(
+                                        "[INFO] Segmentation: empty manip mask; using resolved "
+                                        f"manip instance id={obj_id!r} (n={c0}).",
+                                        flush=True,
+                                    )
+                                    break
+                    if int(np.count_nonzero(segmask)) == 0:
+                        # Prefer a mid-sized blob; avoid defaulting to a near-full-frame instance id.
+                        uniq, counts = np.unique(segmask_2d, return_counts=True)
+                        best_u = None
+                        best_c = -1
+                        in_band = [
+                            (u, c)
+                            for u, c in zip(uniq, counts)
+                            if int(u) != 0
+                            and int(c) >= 300
+                            and int(c) <= int(0.38 * pix)
+                        ]
+                        pool = in_band if in_band else [(u, c) for u, c in zip(uniq, counts) if int(u) != 0]
+                        for u, c in pool:
+                            if int(c) > best_c:
+                                best_c = int(c)
+                                best_u = u
+                        if best_u is not None:
+                            segmask = (segmask_2d == best_u).astype(np.uint8)
+                            obj_id = best_u
+                        else:
+                            print(f"[WARNING] Object ID not found in segmentation (env_id={e})!")
+                            segmask = np.zeros((segmask_2d.shape[0], segmask_2d.shape[1]), dtype=np.uint8)
                 break
         else:
             # Create dummy mask
@@ -755,6 +1174,13 @@ class BenchmarkPipeline:
         # Calculate offset: gripper to function point
         offset_pos = ee_pos - function_point_3d
         obj_pos = self.object_prim.data.root_com_pos_w[0, :3].cpu().numpy()
+        ee_obj_dist = float(np.linalg.norm(ee_pos - obj_pos))
+        com_plausible = (
+            ee_obj_dist <= 2.2
+            and abs(float(obj_pos[2])) < 2.5
+            and abs(float(obj_pos[0])) < 10.0
+            and abs(float(obj_pos[1])) < 10.0
+        )
         func_obj_dist = float(np.linalg.norm(function_point_3d - obj_pos))
         # Also store function offset in EE-local frame for rigid transform consistency.
         # local_func_offset means: function_world = ee_world + R_ee @ local_func_offset
@@ -767,8 +1193,9 @@ class BenchmarkPipeline:
 
         # Sanity checks for bad deprojection:
         # 1) function point should usually be below gripper after grasp
-        # 2) function point should stay close to object COM
-        if offset_pos[2] < 0 or func_obj_dist > 0.25:
+        # 2) function point should stay close to object COM **only if** COM read is plausible.
+        needs_recovery = offset_pos[2] < 0 or (func_obj_dist > 0.25 and com_plausible)
+        if needs_recovery:
             print(
                 "[WARNING] Function point deprojection inconsistent "
                 f"(offset_z={offset_pos[2]:.4f}, dist_to_obj={func_obj_dist:.4f})."
@@ -800,7 +1227,8 @@ class BenchmarkPipeline:
                     func_world_refined = self._camera_to_world(func_cam_refined)
                     refined_offset = ee_pos - func_world_refined
                     refined_dist = float(np.linalg.norm(func_world_refined - obj_pos))
-                    if refined_offset[2] >= -1e-3 and refined_dist <= 0.35:
+                    ok_vs_com = (not com_plausible) or (refined_dist <= 0.35)
+                    if refined_offset[2] >= -1e-3 and ok_vs_com:
                         function_point_3d = func_world_refined
                         offset_pos = refined_offset
                         recovered = True
@@ -812,9 +1240,16 @@ class BenchmarkPipeline:
                 print(f"[WARN] Function-point depth recovery failed: {e}")
 
             if not recovered:
-                print("[WARNING] Using object COM as function-point fallback.")
-                function_point_3d = obj_pos.copy()
-                offset_pos = ee_pos - function_point_3d
+                if com_plausible:
+                    print("[WARNING] Using object COM as function-point fallback.")
+                    function_point_3d = obj_pos.copy()
+                    offset_pos = ee_pos - function_point_3d
+                else:
+                    print(
+                        "[WARNING] Object COM read implausible vs EE "
+                        f"(ee_obj_dist={ee_obj_dist:.4f} m); keeping deprojected function point."
+                    )
+                    offset_pos = ee_pos - function_point_3d
 
             if local_func_offset is not None:
                 try:
@@ -847,19 +1282,31 @@ class BenchmarkPipeline:
                     cy = self.camera.data.intrinsic_matrices[0, 1, 2].item()
                     obj_u = float(fx * (obj_cam[0] / (-obj_cam[2])) + cx)
                     obj_v = float(cy - fy * (obj_cam[1] / (-obj_cam[2])))
+                    pts_xy = np.stack([xs.astype(np.float64), ys.astype(np.float64)], axis=1)
+                    dist_com_to_mask_px = float(
+                        np.sqrt(np.min((pts_xy[:, 0] - obj_u) ** 2 + (pts_xy[:, 1] - obj_v) ** 2))
+                    )
                     px_err = float(np.linalg.norm(np.array([obj_u - seg_cx, obj_v - seg_cy], dtype=np.float64)))
                     print(
                         f"[CHECK] Obj COM projection=({obj_u:.1f},{obj_v:.1f}), "
                         f"seg centroid=({seg_cx:.1f},{seg_cy:.1f}), px_err={px_err:.1f}, "
+                        f"dist_COM_to_mask_px={dist_com_to_mask_px:.1f}, "
                         f"bbox=({x_min},{y_min})-({x_max},{y_max})"
                     )
-                    # COM projection may be far from visible silhouette centroid for elongated objects.
-                    # Use a conservative suspect flag only when clearly inconsistent.
+                    # COM may lie far from the mask **centroid** for elongated tools, but still
+                    # project onto the segmented region. Only flag suspect if COM is outside the
+                    # bbox margin, far from every mask pixel, AND far from centroid.
+                    margin = 80.0
                     in_bbox_margin = (
-                        (x_min - 60.0) <= obj_u <= (x_max + 60.0)
-                        and (y_min - 60.0) <= obj_v <= (y_max + 60.0)
+                        (x_min - margin) <= obj_u <= (x_max + margin)
+                        and (y_min - margin) <= obj_v <= (y_max + margin)
                     )
-                    self.transform_suspect = (not in_bbox_margin) and (px_err > 220.0)
+                    com_projects_onto_mask = dist_com_to_mask_px <= 90.0
+                    self.transform_suspect = (
+                        (not in_bbox_margin)
+                        and (not com_projects_onto_mask)
+                        and (px_err > 220.0)
+                    )
                     if self.transform_suspect:
                         print(
                             "[ERROR] Transform self-check failed: object COM projection far from segmask. "
@@ -1831,7 +2278,8 @@ Example:
             print(f"  Gripper target z: {gripper_target[2]:.4f}m")
 
             # ============ Execute Trajectory ============
-            from isaaclab.utils.math import subtract_frame_transforms
+            # ``BaseSimulator.move_to`` / ``_move_to_ik_impl`` treat (pos, quat) as **world** frame
+            # and convert to the robot base frame internally. Do not pre-subtract here.
 
             print(f"  Current EE: {ee_pos[:3]}")
             print(f"  Target EE (gripper_target): {gripper_target[:3]}")
@@ -1863,6 +2311,13 @@ Example:
             }
             self._save_placement_debug_points(debug_points)
 
+            def _refresh_ee_quat() -> None:
+                nonlocal ee_quat_current
+                _, q_now = self.get_ee_pose()
+                ee_quat_current = torch.tensor(
+                    q_now, dtype=torch.float32, device=device
+                ).unsqueeze(0)
+
             def _move_world(
                 goal_world: np.ndarray,
                 tag: str,
@@ -1873,15 +2328,12 @@ Example:
                 goal_t = torch.from_numpy(goal_world.astype(np.float32)).unsqueeze(0).to(device)
                 goal_t_b = goal_t.expand(b_pose, -1)
                 ee_quat_b = ee_quat_current.expand(b_pose, -1).contiguous()
-                p_b, q_b = subtract_frame_transforms(
-                    root_state[:, :3], root_state[:, 3:7], goal_t_b, ee_quat_b
-                )
                 print(f"  [MOVE] {tag}: {goal_world[:3]}")
                 q6_hook = self._make_action_recognition_substep_hook(tag)
                 if q6_hook is not None:
                     self.manip.set_post_apply_actions_hook(q6_hook, reset_index=True)
                 try:
-                    _res = self.manip.move_to(p_b, q_b, gripper_open=gripper_open)
+                    _res = self.manip.move_to(goal_t_b, ee_quat_b, gripper_open=gripper_open)
                 finally:
                     if q6_hook is not None:
                         self.manip.clear_post_apply_actions_hook()
@@ -1935,6 +2387,24 @@ Example:
                 print("  [ERROR] Descend-to-release failed; aborting placement.")
                 return False
 
+            ee_after_desc, _ = self.get_ee_pose()
+            descend_err = float(np.linalg.norm(ee_after_desc - gripper_target[:3]))
+            if descend_err > 0.022:
+                print(
+                    f"  [INFO] Descend position error {descend_err*1000:.1f}mm — "
+                    "IK-only refine toward put-down pose."
+                )
+                was_mp = bool(self.manip.enable_motion_planning)
+                self.manip.enable_motion_planning = False
+                try:
+                    _refresh_ee_quat()
+                    if not _move_world(
+                        gripper_target, "refine_putdown", gripper_open=False, wait_steps=8
+                    ):
+                        print("  [WARN] refine_putdown did not converge; continuing.")
+                finally:
+                    self.manip.enable_motion_planning = was_mp
+
             # Wait longer after put-down, then open gripper.
             wait_after_putdown_steps = int(
                 waypoint_answer.get(
@@ -1952,23 +2422,45 @@ Example:
 
             # Step 3: Release object
             print(f"  [2/2] Releasing object...")
-            self.manip.wait(gripper_open=True, steps=8)
+            self.manip.wait(gripper_open=True, steps=24)
 
             # Wait after gripper opens, then lift/retreat.
-            wait_after_release_steps = int(waypoint_answer.get("wait_after_release_steps", 20))
+            wait_after_release_steps = int(waypoint_answer.get("wait_after_release_steps", 35))
             if wait_after_release_steps > 0:
                 print(f"  [WAIT] after_release_steps={wait_after_release_steps}")
                 self.manip.wait(gripper_open=True, steps=wait_after_release_steps)
 
-            # Step 4: Post-contact retreat (was previously missing execution).
+            # Step 4: Post-contact retreat — refresh EE, lift clear, then exit waypoint.
+            _refresh_ee_quat()
+            ee_after_rel, _ = self.get_ee_pose()
+            lift_clear = ee_after_rel.copy()
+            lift_clear[2] = max(
+                float(lift_clear[2] + 0.12),
+                float(gripper_target[2]) + 0.10,
+            )
+            if not _move_world(
+                lift_clear, "post_lift_clear", gripper_open=True, wait_steps=12
+            ):
+                print("  [WARN] Post vertical lift failed; attempting exit anyway.")
+
+            _refresh_ee_quat()
+            ee_for_exit, _ = self.get_ee_pose()
             post_retreat = post_gripper_target.copy()
             post_retreat[2] = max(
-                float(post_retreat[2] + 0.10),   # raise over local post point
-                float(gripper_target[2] + 0.08), # avoid scraping right after release
-                float(ee_pos[2]),                # do not dip below current ee height
+                float(post_retreat[2] + 0.10),
+                float(gripper_target[2] + 0.08),
+                float(ee_for_exit[2]) + 0.05,
             )
             if not _move_world(post_retreat, "post_contact", gripper_open=True):
-                print("  [WARN] Post-contact retreat failed after release.")
+                was_mp2 = bool(self.manip.enable_motion_planning)
+                try:
+                    self.manip.enable_motion_planning = False
+                    if not _move_world(
+                        post_retreat, "post_contact_ik", gripper_open=True, wait_steps=12
+                    ):
+                        print("  [WARN] Post-contact retreat failed after release.")
+                finally:
+                    self.manip.enable_motion_planning = was_mp2
 
             # Final static hold for clearer end-state in video.
             final_static_steps = int(waypoint_answer.get("final_static_steps", 30))
