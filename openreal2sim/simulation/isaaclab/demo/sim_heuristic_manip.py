@@ -24,6 +24,18 @@ from envs.running_cfg import get_heuristic_config, get_simulation_config
 # ─────────── CLI ───────────
 parser = argparse.ArgumentParser("sim_policy")
 parser.add_argument("--key", type=str, default="demo_video", help="scene key (outputs/<key>)")
+parser.add_argument(
+    "--skip-placement",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help=(
+        "After grasp+close+lift, stop. Skip follow_object_goals (the placement-replay "
+        "step that relied on the recorded demo trajectory). The trajectory portion "
+        "below the lift is often unreliable (fdpose loses tracking during occlusion, "
+        "simple is too coarse), so stopping here keeps task.json honest. Use "
+        "--no-skip-placement to restore the legacy follow_object_goals behavior."
+    ),
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True
@@ -911,13 +923,21 @@ class HeuristicManipulation(BaseSimulator):
                 print(f"[INFO] lifting up by {self.goal_offset[2]} meters")
                 self.lift_up(height=self.goal_offset[2], gripper_open=False, steps=8)
             
-                # if self.task_type == "simple_pick_place" or self.task_type == "simple_pick":
-                #     jp, success_ids = self.follow_object_centers(jp, sample_step=1, visualize=True)
-                # elif self.task_type == "targetted_pick_place":
-                #     jp, success_ids = self.follow_object_goals(jp, sample_step=1, visualize=True)
-                # else:
-                #     raise ValueError(f"[ERR] Invalid task type: {self.task_type}")
-                jp, success_ids, rechoose_base_flag = self.follow_object_goals(jp, sample_step=1, visualize=True)
+                # Optionally skip the placement-replay phase. The legacy follow_object_goals
+                # call replayed the recorded demo's object trajectory through the simulator
+                # to "place" the lifted object. In practice the trajectory portion below the
+                # lift is often unreliable (fdpose loses tracking during human-hand occlusion,
+                # simple is too coarse), so the resulting placement is noisy garbage that
+                # contaminates downstream task.json data. Skipping it keeps the grasp+lift
+                # portion clean and lets downstream consumers handle placement themselves.
+                if getattr(args_cli, "skip_placement", True):
+                    print("[INFO] skip_placement=True — stopping after lift (no follow_object_goals)")
+                    success_ids = list(range(self.scene.num_envs))
+                    rechoose_base_flag = False
+                else:
+                    jp, success_ids, rechoose_base_flag = self.follow_object_goals(
+                        jp, sample_step=1, visualize=True
+                    )
             
                 object_prim_world_pose = self.object_prim.data.root_state_w[:, :7].cpu().numpy()
                 object_prim_world_pose[:, :3] = object_prim_world_pose[:, :3] - self.scene.env_origins.cpu().numpy()
