@@ -1,11 +1,17 @@
 """
-Left/right *instruction* evaluation as four independent boolean predicates (world +X “right”).
+Left/right *instruction* evaluation as four independent boolean predicates.
 
 This module lives at `benchmark/` (not under `sim_env/pddl/`) so `run_benchmark` can import it
 without executing `pddl/__init__.py` (which pulls Isaac/Omni and breaks early startup).
 
 The four T/F values are *not* an AND of the user goal: for instruction "right" the success
 is right_to_initial AND right_part_of_table; for "left", left_to_initial AND left_part_of_table.
+
+Frame of reference for "right":
+    - If `camera_opencv_to_world` (4x4) is supplied, "right" = +x in the camera's image
+      plane (OpenCV convention), so the verdict matches what a viewer sees in the video.
+    - If omitted, falls back to the legacy "world +X = right" convention.
+The choice is recorded in the JSON's `axis` field for downstream auditing.
 """
 
 from __future__ import annotations
@@ -30,24 +36,54 @@ class FourPredicates:
     left_part_of_table: bool
 
 
+def _project_to_camera_x(
+    p_world: np.ndarray, camera_opencv_to_world: np.ndarray
+) -> float:
+    """Return the x component of `p_world` in the camera's OpenCV frame.
+
+    OpenCV convention: camera +x = right in the image, +y = down, +z = into scene.
+    Only the upper-left 3x3 rotation matters for direction; translation cancels out
+    when we take differences of points, but for absolute table_center we still
+    want the full 4x4 inverse.
+    """
+    cw = np.asarray(camera_opencv_to_world, dtype=np.float64)
+    if cw.shape != (4, 4):
+        raise ValueError(
+            f"camera_opencv_to_world must be 4x4, got {cw.shape}"
+        )
+    wc = np.linalg.inv(cw)  # world -> camera
+    p = np.asarray(p_world, dtype=np.float64).reshape(-1)[:3]
+    p_h = np.concatenate([p, [1.0]])
+    p_cam = wc @ p_h
+    return float(p_cam[0])
+
+
 def compute_four_predicates(
     object_com: Array,
     object_com_initial: Array,
     table_center: Array,
     margin_wrt_initial: float = 0.05,
     margin_wrt_table: float = 0.03,
+    camera_opencv_to_world: Optional[Array] = None,
 ) -> tuple[FourPredicates, Dict[str, float]]:
     """
-    World-frame X: +X = “to the right” for horizontal left/right in your experiments.
+    Compute the four directional predicates.
 
-    - dx_init  = object.x - object_initial.x
-    - dx_table = object.x - table_center.x
+    Axis convention:
+      - If `camera_opencv_to_world` is supplied, "right" = +x in the camera image
+        (what the viewer sees in the rendered video).
+      - If omitted, falls back to "world +x = right" (legacy).
+
+    The "x" used in dx_init / dx_table is the chosen axis's coordinate.
     """
-    o = np.asarray(object_com, dtype=np.float64).reshape(-1)
-    o0 = np.asarray(object_com_initial, dtype=np.float64).reshape(-1)
-    tc = np.asarray(table_center, dtype=np.float64).reshape(-1)
-    dx_init = float(o[0] - o0[0])
-    dx_table = float(o[0] - tc[0])
+    if camera_opencv_to_world is not None:
+        cw = np.asarray(camera_opencv_to_world, dtype=np.float64)
+        x_of = lambda p: _project_to_camera_x(p, cw)
+    else:
+        x_of = lambda p: float(np.asarray(p, dtype=np.float64).reshape(-1)[0])
+
+    dx_init = x_of(object_com) - x_of(object_com_initial)
+    dx_table = x_of(object_com) - x_of(table_center)
 
     p = FourPredicates(
         right_to_initial=dx_init > margin_wrt_initial,
@@ -58,6 +94,7 @@ def compute_four_predicates(
     details = {
         "dx_init": dx_init,
         "dx_table": dx_table,
+        "axis_frame": "camera_opencv_x" if camera_opencv_to_world is not None else "world_x",
     }
     return p, details
 
@@ -122,6 +159,7 @@ def build_verdict_dict(
     table_center_world: Array,
     margin_wrt_initial: float = 0.05,
     margin_wrt_table: float = 0.03,
+    camera_opencv_to_world: Optional[Array] = None,
 ) -> Dict[str, Any]:
     p, ddetails = compute_four_predicates(
         object_com_final,
@@ -129,11 +167,12 @@ def build_verdict_dict(
         table_center_world,
         margin_wrt_initial=margin_wrt_initial,
         margin_wrt_table=margin_wrt_table,
+        camera_opencv_to_world=camera_opencv_to_world,
     )
     ok = pddl_success_for_instruction(place_direction, p)
     return {
         "place_direction": place_direction,
-        "axis": "world_x_plus_is_right",
+        "axis": "camera_image_x_plus_is_right" if camera_opencv_to_world is not None else "world_x_plus_is_right",
         "margins_m": {
             "wrt_object_initial": margin_wrt_initial,
             "wrt_table_center": margin_wrt_table,

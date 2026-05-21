@@ -521,7 +521,10 @@ def run_simple_pick_place(
         q8_rng = np.random.default_rng(45)
         run_completion_proximity_question(pipeline, q8_rng, task_description=task_text)
 
-        # PDDL-style direction verdict: four independent T/F (world +X) + instruction AND.
+        # PDDL-style direction verdict: four independent T/F + instruction AND.
+        # Frame: prefer the camera image plane (matches what the viewer sees in the rendered
+        # video) by passing the scene's camera_opencv_to_world; falls back to world +x if
+        # the camera matrix isn't available in task_config.
         pddl_path = None
         try:
             obj_final = pipeline.get_object_pose()
@@ -532,6 +535,11 @@ def run_simple_pick_place(
                     "    [WARN] No scene['background'] table pose; "
                     "using image-center depth fallback for table_center_world"
                 )
+            cam_mat = None
+            try:
+                cam_mat = (task_config.get("camera_info") or {}).get("camera_opencv_to_world")
+            except AttributeError:
+                cam_mat = None
             pddl_path = write_pddl_direction_verdict(
                 output_dir,
                 place_direction=place_dir,
@@ -540,6 +548,7 @@ def run_simple_pick_place(
                 table_center_world=tcw,
                 margin_wrt_initial=pddl_margin_initial,
                 margin_wrt_table=pddl_margin_table,
+                camera_opencv_to_world=cam_mat,
             )
             print(f"    [INFO] PDDL direction verdict (4 predicates) -> {pddl_path}")
         except Exception as _e:  # noqa: BLE001
