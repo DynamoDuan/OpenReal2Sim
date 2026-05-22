@@ -17,6 +17,9 @@ class ObjectState:
     bbox_min: Optional[torch.Tensor] = None  # [B, 3] 包围盒最小值
     bbox_max: Optional[torch.Tensor] = None  # [B, 3] 包围盒最大值
     is_held: bool = False  # 是否被抓取
+    # Optional orientation as wxyz quaternion (world frame). Needed for rotation
+    # predicates (RotatedClockwise / RotatedCounterclockwise).
+    quaternion: Optional[torch.Tensor] = None  # [B, 4] wxyz, world frame
 
 
 @dataclass
@@ -344,6 +347,74 @@ class PredicateChecker:
         # 水平距离小且高度更高
         return (horizontal_dist < self.tolerance) & (height_diff > 0)
 
+    # ─────────────────────── Rotation predicates ─────────────────────────
+    def _yaw_about_camera_z_deg(self, quat_wxyz: torch.Tensor) -> torch.Tensor:
+        """Compute object's yaw angle about the camera's image-plane axis (camera-z).
+        Given an object's world-frame wxyz quaternion, return the in-image rotation
+        angle in degrees. Sign convention: positive = counter-clockwise in image.
+
+        If camera_extrinsics is None, falls back to world-z yaw.
+        """
+        q = quat_wxyz
+        if q.dim() == 1:
+            q = q.unsqueeze(0)
+        # Convert wxyz quat to 3x3 rotation matrix (world frame, R_wo: object → world)
+        w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        B = q.shape[0]
+        R = torch.stack([
+            1 - 2*(y*y + z*z), 2*(x*y - w*z), 2*(x*z + w*y),
+            2*(x*y + w*z), 1 - 2*(x*x + z*z), 2*(y*z - w*x),
+            2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x*x + y*y),
+        ], dim=-1).reshape(B, 3, 3).to(q.device)
+
+        # Project the object's local-x axis into the world, then into the camera frame,
+        # then look at its (x_img, y_img) components → yaw in image plane.
+        obj_x_world = R[:, :, 0]  # [B, 3]
+        if self.use_camera_frame and self.camera_extrinsics is not None:
+            R_cam_from_world = self.camera_extrinsics.rotation_matrix.to(q.device).T  # world→cam
+            obj_x_cam = obj_x_world @ R_cam_from_world.T  # apply rotation
+        else:
+            obj_x_cam = obj_x_world  # fall back to world frame
+        # Image-plane angle of the object's local-x axis as the viewer sees it.
+        # OpenCV camera frame: +x_cam = image right, +y_cam = image DOWN.
+        # We want the angle of the projected axis with the convention
+        # "viewer-CCW is positive" — i.e., right→up→left→down. That means we
+        # compute atan2 using (-y_cam) so up is positive.
+        yaw_rad = torch.atan2(-obj_x_cam[:, 1], obj_x_cam[:, 0])
+        return torch.rad2deg(yaw_rad)
+
+    def check_rotated_clockwise(self, obj_name: str,
+                                scene_objects: Dict[str, ObjectState],
+                                initial_quat: Optional[torch.Tensor] = None,
+                                min_angle_deg: float = 30.0) -> torch.Tensor:
+        """True if obj has rotated CLOCKWISE in the image plane by ≥ min_angle_deg
+        compared to its initial orientation. initial_quat (wxyz) must be supplied
+        (typically captured at episode start)."""
+        obj_state = self._get_object_state(obj_name, scene_objects)
+        if obj_state.quaternion is None or initial_quat is None:
+            return torch.zeros(1, dtype=torch.bool, device=obj_state.position.device)
+        yaw_now = self._yaw_about_camera_z_deg(obj_state.quaternion)
+        yaw_0 = self._yaw_about_camera_z_deg(initial_quat)
+        delta = yaw_now - yaw_0
+        # Normalize to (-180, 180]
+        delta = ((delta + 180.0) % 360.0) - 180.0
+        # CW in image = negative yaw delta (with our +CCW convention)
+        return delta <= -min_angle_deg
+
+    def check_rotated_counterclockwise(self, obj_name: str,
+                                        scene_objects: Dict[str, ObjectState],
+                                        initial_quat: Optional[torch.Tensor] = None,
+                                        min_angle_deg: float = 30.0) -> torch.Tensor:
+        """True if obj has rotated COUNTERCLOCKWISE in image plane by ≥ min_angle_deg."""
+        obj_state = self._get_object_state(obj_name, scene_objects)
+        if obj_state.quaternion is None or initial_quat is None:
+            return torch.zeros(1, dtype=torch.bool, device=obj_state.position.device)
+        yaw_now = self._yaw_about_camera_z_deg(obj_state.quaternion)
+        yaw_0 = self._yaw_about_camera_z_deg(initial_quat)
+        delta = yaw_now - yaw_0
+        delta = ((delta + 180.0) % 360.0) - 180.0
+        return delta >= min_angle_deg
+
     def check_on_table(self, obj_name: str, scene_objects: Dict[str, ObjectState],
                       table_height: float = 0.0) -> torch.Tensor:
         """检查物体是否在桌面上"""
@@ -351,6 +422,25 @@ class PredicateChecker:
         # 高度接近桌面高度
         height_diff = torch.abs(obj_state.position[:, 2] - table_height)
         return height_diff < self.tolerance
+
+
+def _prim_quat_wxyz(prim) -> Optional[torch.Tensor]:
+    """Try to extract a [B, 4] wxyz quaternion from an Isaac Lab prim. Returns
+    None if the field isn't available — rotation predicates simply won't fire
+    for that object."""
+    data = getattr(prim, "data", None)
+    if data is None:
+        return None
+    # Isaac Lab's RigidObjectData typically exposes root_quat_w as (w, x, y, z)
+    for attr in ("root_quat_w", "root_state_w"):
+        v = getattr(data, attr, None)
+        if v is None:
+            continue
+        if attr == "root_state_w":
+            # root_state_w is [B, 13]: pos(3), quat(4), lin_vel(3), ang_vel(3) — quat starts at index 3
+            return v[:, 3:7]
+        return v[:, :4]
+    return None
 
 
 def create_scene_objects_from_sim(sim) -> Dict[str, ObjectState]:
@@ -368,13 +458,15 @@ def create_scene_objects_from_sim(sim) -> Dict[str, ObjectState]:
     # 获取主物体
     if hasattr(sim, 'object_prim'):
         obj_pos = sim.object_prim.data.root_com_pos_w[:, :3]  # [B, 3]
-        scene_objects['object_00'] = ObjectState(position=obj_pos)
+        obj_quat = _prim_quat_wxyz(sim.object_prim)
+        scene_objects['object_00'] = ObjectState(position=obj_pos, quaternion=obj_quat)
 
     # 获取其他物体
     if hasattr(sim, 'other_object_prims'):
         for i, prim in enumerate(sim.other_object_prims):
             obj_pos = prim.data.root_com_pos_w[:, :3]  # [B, 3]
-            scene_objects[f'object_{i+1:02d}'] = ObjectState(position=obj_pos)
+            obj_quat = _prim_quat_wxyz(prim)
+            scene_objects[f'object_{i+1:02d}'] = ObjectState(position=obj_pos, quaternion=obj_quat)
 
     # 获取桌面中心 (作为参考)
     if hasattr(sim, 'background_prim'):

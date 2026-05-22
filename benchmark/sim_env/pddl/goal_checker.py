@@ -52,6 +52,10 @@ class PDDLGoalChecker:
         # 初始距离 (用于 CloserTo/FarFrom)
         self.initial_distances: Dict[tuple, float] = {}
 
+        # Initial orientation per object (用于 RotatedClockwise/CounterClockwise)
+        # Captured at episode start via set_initial_quaternions(scene_objects).
+        self.initial_quaternions: Dict[str, torch.Tensor] = {}
+
     def set_camera_extrinsics(self, position: Union[torch.Tensor, np.ndarray],
                              quaternion: Union[torch.Tensor, np.ndarray]):
         """
@@ -91,6 +95,14 @@ class PDDLGoalChecker:
             return True
 
         return False
+
+    def set_initial_quaternions(self, scene_objects: Dict[str, ObjectState]):
+        """Snapshot each object's wxyz quaternion at episode start. Required for
+        RotatedClockwise / RotatedCounterclockwise predicates."""
+        self.initial_quaternions = {}
+        for name, st in scene_objects.items():
+            if st.quaternion is not None:
+                self.initial_quaternions[name] = st.quaternion.detach().clone()
 
     def set_initial_distances(self, scene_objects: Dict[str, ObjectState]):
         """
@@ -424,6 +436,32 @@ class PDDLGoalChecker:
                     message=f"OnTable({obj_name}): {success}"
                 )
 
+            elif predicate == 'RotatedClockwise':
+                obj_name = args[0]
+                init_q = self.initial_quaternions.get(obj_name) if hasattr(self, 'initial_quaternions') else None
+                success_tensor = self.predicate_checker.check_rotated_clockwise(
+                    obj_name, scene_objects, initial_quat=init_q
+                )
+                success = bool(success_tensor[env_idx] if env_idx < len(success_tensor) else success_tensor[0])
+                return GoalCheckResult(
+                    success=success,
+                    details={predicate: success},
+                    message=f"RotatedClockwise({obj_name}): {success}"
+                )
+
+            elif predicate == 'RotatedCounterclockwise':
+                obj_name = args[0]
+                init_q = self.initial_quaternions.get(obj_name) if hasattr(self, 'initial_quaternions') else None
+                success_tensor = self.predicate_checker.check_rotated_counterclockwise(
+                    obj_name, scene_objects, initial_quat=init_q
+                )
+                success = bool(success_tensor[env_idx] if env_idx < len(success_tensor) else success_tensor[0])
+                return GoalCheckResult(
+                    success=success,
+                    details={predicate: success},
+                    message=f"RotatedCounterclockwise({obj_name}): {success}"
+                )
+
             else:
                 return GoalCheckResult(
                     success=False,
@@ -469,9 +507,10 @@ class SimulatorGoalChecker(PDDLGoalChecker):
         # 自动提取相机外参
         self.get_camera_extrinsics_from_sim(sim)
 
-        # 设置初始距离
+        # 设置初始距离 + 初始姿态 (后者用于 Rotated{Clockwise,Counterclockwise})
         scene_objects = create_scene_objects_from_sim(sim)
         self.set_initial_distances(scene_objects)
+        self.set_initial_quaternions(scene_objects)
 
     def check_from_sim(self, sim, env_idx: int = 0) -> GoalCheckResult:
         """从仿真器检查目标"""

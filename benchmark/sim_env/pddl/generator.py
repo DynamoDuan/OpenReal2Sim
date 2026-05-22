@@ -50,6 +50,35 @@ class PDDLGenerator:
         r'\bon\s+southeast': 'BackRightOf',
         r'\bon\s+southwest': 'BackLeftOf',
 
+        # Rotation predicates (camera image-plane rotation).
+        # Place these early so they aren't masked by translation patterns.
+        r'\brotat\w*\s+clockwise\b': 'RotatedClockwise',
+        r'\brotat\w*\s+counter[\s-]?clockwise\b': 'RotatedCounterclockwise',
+        r'\brotat\w*\s+ccw\b': 'RotatedCounterclockwise',
+        r'\bturn\w*\s+clockwise\b': 'RotatedClockwise',
+        r'\bturn\w*\s+counter[\s-]?clockwise\b': 'RotatedCounterclockwise',
+
+        # Generic pick-and-place (no direction) — for cases where the trajectory
+        # has no meaningful horizontal displacement; the object is picked up
+        # and placed back at (roughly) the same spot.
+        r'\bplace\s+(?:it\s+)?on\s+the\s+same\s+spot\b': 'PickedAndPlaced',
+        r'\bplace\s+(?:it\s+)?back\b': 'PickedAndPlaced',
+        r'\bplace\s+(?:it\s+)?down\b': 'PickedAndPlaced',
+
+        # Natural camera-relative phrasings — MUST come before the generic
+        # near/closer/further patterns below, since otherwise "closer to the camera"
+        # would be matched by `closer\s+to\s+(\w+)` and capture "the" as target.
+        # Semantics: InFrontOf=-z_cam (closer to camera), Behind=+z_cam (further).
+        r'(?:to\s+the\s+)?left\s+(?:and\s+)?(?:closer|nearer)\s+to\s+(?:the\s+)?camera': 'FrontLeftOf',
+        r'(?:to\s+the\s+)?right\s+(?:and\s+)?(?:closer|nearer)\s+to\s+(?:the\s+)?camera': 'FrontRightOf',
+        r'(?:to\s+the\s+)?left\s+(?:and\s+)?(?:further|farther)\s+(?:away\s+)?from\s+(?:the\s+)?camera': 'BackLeftOf',
+        r'(?:to\s+the\s+)?right\s+(?:and\s+)?(?:further|farther)\s+(?:away\s+)?from\s+(?:the\s+)?camera': 'BackRightOf',
+        r'(?:closer|nearer)\s+to\s+(?:the\s+)?camera': 'InFrontOf',
+        r'(?:further|farther)\s+(?:away\s+)?from\s+(?:the\s+)?camera': 'Behind',
+        # "to the left" / "to the right" without "on the" — natural English variant
+        r'(?:placing|place)\s+(?:it\s+)?to\s+the\s+left\b': 'LeftOf',
+        r'(?:placing|place)\s+(?:it\s+)?to\s+the\s+right\b': 'RightOf',
+
         # 相对距离
         r'near\s+(\w+)': 'Near',
         r'nearer\s+to\s+(\w+)': 'CloserTo',
@@ -235,6 +264,10 @@ class PDDLGenerator:
                         target_name = target_match.group(1).strip()
                         result['target'] = self._normalize_object_name(target_name)
                         result['obj'] = 'object_00'
+
+                elif predicate == 'PickedAndPlaced':
+                    # Unary predicate — no target object needed
+                    result['obj'] = 'object_00'
 
                 else:
                     # 默认方向谓词
