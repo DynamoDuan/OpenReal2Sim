@@ -22,16 +22,21 @@ export PYTHONPATH="/app:${PYTHONPATH:-}"
 export PYTHONUNBUFFERED=1
 cd /app
 
-# --- Orphan guard ---------------------------------------------------------
+# --- Orphan guard (lockfile-based) ----------------------------------------
 # If a previous instance of this script is already running in the container,
 # refuse to start so two batches don't fight over GPUs and disk.
-SELF_NAME="$(basename "$0")"
-OTHER_PIDS=$(pgrep -f "bash .*${SELF_NAME}" | grep -v "^$$\$" | grep -v "^$PPID\$" || true)
-if [[ -n "${OTHER_PIDS}" ]]; then
-  echo "[FATAL] Another ${SELF_NAME} instance is already running: PIDs=${OTHER_PIDS}"
-  echo "[FATAL] Kill it first:  docker exec <container> kill -9 ${OTHER_PIDS}"
-  exit 2
+LOCKFILE="/tmp/backup_rerun.lock"
+if [[ -f "${LOCKFILE}" ]]; then
+  OLD_PID=$(cat "${LOCKFILE}" 2>/dev/null)
+  if [[ -n "${OLD_PID}" ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
+    echo "[FATAL] Another instance is already running: PID=${OLD_PID}"
+    echo "[FATAL] Kill it first:  docker exec <container> kill -9 ${OLD_PID}"
+    exit 2
+  fi
+  echo "[WARN] Stale lockfile found (PID=${OLD_PID} gone) — removing"
 fi
+echo $$ > "${LOCKFILE}"
+trap 'rm -f "${LOCKFILE}"' EXIT
 
 # --- Helpers --------------------------------------------------------------
 free_gb() {
