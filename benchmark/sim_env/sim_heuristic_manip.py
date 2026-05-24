@@ -545,7 +545,7 @@ class HeuristicManipulation(BaseSimulator):
         obj_success = torch.norm(current_obj_pose - final_goal_pose, dim=1) <= position_threshold
         return obj_success
     
-    def holding_is_success(self, force_threshold: float = 0.1) -> torch.Tensor:
+    def holding_is_success(self, force_threshold: float = 2.0) -> torch.Tensor:
         """Env 0 only: both fingertips report contact force above ``force_threshold`` (N)."""
         left = self.scene["contact_left"].data.net_forces_w[0]   # [N, 3]
         right = self.scene["contact_right"].data.net_forces_w[0]

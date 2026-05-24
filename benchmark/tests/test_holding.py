@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmark.pipeline.execution.holding import (
+    object_at_support_height,
     object_resting_on_support,
     verifier_holding,
 )
@@ -20,7 +21,7 @@ class _FakeManip:
             {"data": type("Data", (), {"joint_pos": np.array([[finger_pos, finger_pos]])})()},
         )()
 
-    def holding_is_success(self):
+    def holding_is_success(self, force_threshold: float = 2.0):
         import torch
 
         return torch.tensor([self._contact_hold])
@@ -66,7 +67,7 @@ def test_dual_contact_while_lifted_is_holding():
         contact_hold=True,
         finger_pos=0.0,
         ee_pos=np.array([2.43, -1.48, 0.25]),
-        obj_pos=np.array([2.43, -1.48, 0.12]),
+        obj_pos=np.array([2.43, -1.48, 0.127]),
     )
     assert verifier_holding(pipe, object_com_initial=obj0) is True
 
@@ -78,5 +79,55 @@ def test_open_gripper_is_not_holding_even_with_contact():
         finger_pos=0.04,
         ee_pos=np.array([2.43, -1.48, 0.25]),
         obj_pos=np.array([2.43, -1.48, 0.12]),
+    )
+    assert verifier_holding(pipe, object_com_initial=obj0) is False
+
+
+def test_weak_contact_after_drop_is_not_holding():
+    """Idle ~0.2 N fingertip noise must not count as grasp (threshold is 2 N)."""
+    obj0 = np.array([2.43, -1.48, 0.107])
+    pipe = _FakePipeline(
+        contact_hold=False,
+        finger_pos=0.0,
+        ee_pos=np.array([2.43, -1.48, 0.25]),
+        obj_pos=np.array([2.43, -1.48, 0.107]),
+    )
+    assert object_at_support_height(pipe, obj0) is True
+    assert verifier_holding(pipe, object_com_initial=obj0) is False
+
+
+def test_lifted_object_at_carry_height_is_holding_with_contact():
+    obj0 = np.array([2.43, -1.48, 0.107])
+    pipe = _FakePipeline(
+        contact_hold=True,
+        finger_pos=0.0,
+        ee_pos=np.array([2.43, -1.48, 0.25]),
+        obj_pos=np.array([2.43, -1.48, 0.127]),
+    )
+    assert object_at_support_height(pipe, obj0) is False
+    assert verifier_holding(pipe, object_com_initial=obj0) is True
+
+
+def test_carry_height_not_support_height():
+    """~1.4 cm above initial is still lifted, not a table drop."""
+    obj0 = np.array([2.43, -1.48, 0.107])
+    pipe = _FakePipeline(
+        contact_hold=True,
+        finger_pos=0.0,
+        ee_pos=np.array([2.43, -1.48, 0.25]),
+        obj_pos=np.array([2.43, -1.48, 0.1205]),
+    )
+    assert object_at_support_height(pipe, obj0) is False
+    assert verifier_holding(pipe, object_com_initial=obj0) is True
+
+
+def test_z_at_initial_beats_weak_contact():
+    """Drop: Z back on table even if sensors still report idle contact."""
+    obj0 = np.array([2.43, -1.48, 0.107])
+    pipe = _FakePipeline(
+        contact_hold=True,
+        finger_pos=0.0,
+        ee_pos=np.array([2.43, -1.48, 0.25]),
+        obj_pos=np.array([2.43, -1.48, 0.107]),
     )
     assert verifier_holding(pipe, object_com_initial=obj0) is False

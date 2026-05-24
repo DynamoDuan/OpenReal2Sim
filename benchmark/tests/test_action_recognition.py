@@ -728,7 +728,7 @@ class TestRunActionRecognitionSkips:
         if len(pl.question_history) == 0:
             pytest.skip("entry was filtered (displacement or similarity)")
         dbg_files = list(tmp_path.glob("action_recognition_debug_*.png"))
-        assert dbg_files, "debug=True should write action_recognition_debug_*.png"
+        assert not dbg_files, "Q4 debug PNGs are no longer written"
 
 
 # ---------------------------------------------------------------------------

@@ -24,6 +24,14 @@ from benchmark.pipeline.execution.grid import (
     tile_center_pixel,
 )
 from benchmark.pipeline.execution.holding import verifier_holding as _verifier_holding
+from benchmark.pipeline.execution.holding import object_at_support_height as _object_at_support_height
+
+# Shared hint for every closed-loop VLM poll (release / rotate / move / keypoint).
+_CLOSED_LOOP_FOV_HINT = (
+    "Try to keep the held object fully within the camera field of view; "
+    "prefer choices that keep the object visible and avoid moves that would "
+    "likely push it out of frame."
+)
 
 
 @dataclass
@@ -49,13 +57,13 @@ class ClosedLoopConfig:
     point_labeling_at_settle: bool = True
     action_recognition_at_settle: bool = True
     action_recognition_debug: bool = False
-    action_recognition_axis_experiment: bool = False
     forward_dynamics_at_settle: bool = True
     forward_dynamics_first_settle_only: bool = False
     task_completion_at_settle: bool = True  # Q7 floating at settle (off only if floating_at_settle=False)
     wrist_rotation: bool = False             # ask VLM whether to rotate wrist each step
     wrist_rotation_deg: float = 45.0         # rotation increment per step (degrees)
     max_ar_before_candidates: int = 8        # settle Q4 before-frame pool size
+    backfill_ar_to_match_fd: bool = True     # if Q4 < Q5 at a settle, try extra snapshot pairs
 
 
 def _rotate_quat_around_approach(quat_wxyz: np.ndarray, delta_deg: float) -> np.ndarray:
@@ -212,10 +220,48 @@ _KP_COLORS = [
     (255, 80,   0),   # blue
     (0,  220, 220),   # yellow
 ]
+# Object COM projected to ground, then to camera — distinct from tile keypoint dots.
+_COM_GROUND_COLOR = (255, 0, 255)  # magenta (BGR)
+
+
+def _object_com_ground_pixel(
+    pipeline: Any,
+    ground_z: float,
+) -> Optional[Tuple[int, int]]:
+    """Project object COM (XY) onto ground Z, then into the camera image."""
+    try:
+        obj_com_w = pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
+        pt_ground = np.array([obj_com_w[0], obj_com_w[1], float(ground_z)], dtype=np.float64)
+        fc = pipeline._world_to_camera(pt_ground)
+        if fc[2] >= -1e-6:
+            return None
+        fx = pipeline.camera.data.intrinsic_matrices[0, 0, 0].item()
+        fy = pipeline.camera.data.intrinsic_matrices[0, 1, 1].item()
+        cx = pipeline.camera.data.intrinsic_matrices[0, 0, 2].item()
+        cy = pipeline.camera.data.intrinsic_matrices[0, 1, 2].item()
+        u = fx * (fc[0] / (-fc[2])) + cx
+        v = cy - fy * (fc[1] / (-fc[2]))
+        return int(round(u)), int(round(v))
+    except Exception:
+        return None
+
+
+def _draw_com_ground_marker(image: np.ndarray, uv: Tuple[int, int]) -> None:
+    """Draw magenta COM-on-ground projection (in-place)."""
+    h, w = image.shape[:2]
+    ux = int(np.clip(uv[0], 0, w - 1))
+    uy = int(np.clip(uv[1], 0, h - 1))
+    cv2.drawMarker(
+        image, (ux, uy), _COM_GROUND_COLOR, cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA,
+    )
+    cv2.circle(image, (ux, uy), 10, _COM_GROUND_COLOR, 2, cv2.LINE_AA)
+
 
 def _annotate_tile_keypoints(
     image: np.ndarray,
     candidates: List[Tuple[int, int, float]],
+    *,
+    com_ground_uv: Optional[Tuple[int, int]] = None,
 ) -> np.ndarray:
     """Draw Q[i] colored dots on image for tile keypoint candidates."""
     annotated = image.copy()
@@ -223,6 +269,8 @@ def _annotate_tile_keypoints(
         color = _KP_COLORS[i % len(_KP_COLORS)]
         cv2.circle(annotated, (int(x), int(y)), 7, color, -1)
         cv2.circle(annotated, (int(x), int(y)), 7, (255, 255, 255), 1)
+    if com_ground_uv is not None:
+        _draw_com_ground_marker(annotated, com_ground_uv)
     return annotated
 
 
@@ -365,6 +413,8 @@ def run_closed_loop_placement(
     from benchmark.runner.episode_utils import place_goal_screen_phrase
     from benchmark.pipeline.questions.direction_verdict import resolve_placement_criterion
 
+    ground_z = float(obj_initial[2]) if obj_initial is not None else None
+
     task_desc = task_description or cfg.task_description
     placement_criterion = cfg.placement_criterion or resolve_placement_criterion(
         task_desc, cfg.place_direction,
@@ -486,6 +536,9 @@ def run_closed_loop_placement(
     grasping_snap: Optional[SettleSnapshot] = getattr(pipeline, "grasping_snap", None)
     prev_snap: Optional[SettleSnapshot] = pre_snap  # post-grasp seed (gap-2 fallback at step 0)
     snap_history: List[Tuple[str, SettleSnapshot]] = []
+    used_ar_pairs: set[Tuple[int, int]] = set()
+    used_ar_before_ids: set[int] = set()
+    settle_question_results: List[Any] = []
 
     def _record_snap(label: str, snap: Optional[SettleSnapshot]) -> None:
         if snap is None:
@@ -497,6 +550,164 @@ def run_closed_loop_placement(
 
     _record_snap("post_grasp", pre_snap)
     _record_snap("grasping", grasping_snap)
+
+    def _run_episode_ar_backfill_if_needed() -> None:
+        if not cfg.backfill_ar_to_match_fd or not cfg.action_recognition_at_settle:
+            return
+        from benchmark.pipeline.schedule.at_settle import try_backfill_ar_episode
+
+        fd_total = sum(int(r.fd_emitted) for r in settle_question_results)
+        ar_total = sum(int(r.ar_emitted) for r in settle_question_results)
+        deficit = fd_total - ar_total
+        if deficit <= 0:
+            return
+        extra = try_backfill_ar_episode(
+            pipeline,
+            snap_history,
+            deficit,
+            used_pairs=used_ar_pairs,
+            used_before_ids=used_ar_before_ids,
+            debug=cfg.action_recognition_debug,
+        )
+        if extra:
+            print(
+                f"  [INFO] Q4 episode backfill complete: +{extra} "
+                f"(fd={fd_total}, ar before={ar_total}, after={ar_total + extra})",
+                flush=True,
+            )
+
+    def _summarize_closed_loop_steps(log: List[Dict]) -> List[Dict]:
+        """Compact per-step view for JSON (tile, move, keypoint, terminal outcome)."""
+        rows: List[Dict] = []
+        for entry in log:
+            if entry.get("question_type") == "closed_loop_planner":
+                rows.append({
+                    "step": entry.get("step"),
+                    "current_tile": entry.get("current_tile"),
+                    "move": entry.get("move"),
+                    "keypoint_idx": entry.get("keypoint_idx"),
+                    "keypoint_pixel": entry.get("keypoint_pixel"),
+                    "release_requested": entry.get("release"),
+                    "wrist_rotation": entry.get("wrist_rotation"),
+                })
+            elif entry.get("dropped") or entry.get("released"):
+                rows.append({
+                    "step": entry.get("step"),
+                    "current_tile": entry.get("current_tile"),
+                    "outcome": "dropped" if entry.get("dropped") else "released",
+                    "verifier_pass": entry.get("verifier_pass"),
+                })
+        return rows
+
+    def _record_closed_loop_episode(
+        *,
+        outcome: str,
+        success: bool,
+        verifier: Optional[Dict] = None,
+    ) -> None:
+        summary = {
+            "closed_loop_steps": step_log,
+            "step_summary": _summarize_closed_loop_steps(step_log),
+            "outcome": outcome,
+            "success": success,
+        }
+        if verifier is not None:
+            summary["verifier"] = verifier
+        pipeline.execution_history.append(summary)
+        pipeline.question_history.append({
+            "question_type": "closed_loop_episode",
+            "outcome": outcome,
+            "success": success,
+            "verifier_pass": (
+                bool(verifier.get("verifier_pass"))
+                if isinstance(verifier, dict) and "verifier_pass" in verifier
+                else None
+            ),
+            "steps": _summarize_closed_loop_steps(step_log),
+        })
+
+    def _finalize_drop_or_release(step_idx: int, *, reason: str) -> bool:
+        """Run placement verifier + terminal Q7 after release or contact loss."""
+        print(f"  [ClosedLoop step {step_idx}] Object {reason} — running verifier")
+        _settle(cfg.wait_after_release_steps, gripper_open=True)
+        ok_place, ver = _run_verifier()
+        print(
+            f"  [ClosedLoop] Drop verifier: {'PASS' if ok_place else 'FAIL'} "
+            f"(criterion={ver.get('placement_criterion')})"
+        )
+        step_log.append({
+            "step": step_idx,
+            "current_tile": current_tile,
+            reason: True,
+            "verifier_pass": ok_place,
+            "verifier": ver,
+        })
+        if cfg.floating_at_settle and cfg.task_completion_at_settle:
+            try:
+                from benchmark.pipeline.questions.task_completion import run_task_completion_question
+
+                run_task_completion_question(
+                    pipeline,
+                    gt_status="complete_success" if ok_place else "complete_failure",
+                    task_description=task_description or cfg.task_description,
+                    phase="terminal",
+                    step_idx=step_idx,
+                )
+            except Exception as _e:  # noqa: BLE001
+                print(f"    [WARN] terminal Q7 failed: {_e}")
+        if pipeline.temporal_order_vqa_enabled:
+            pipeline.capture_temporal_order_frame("post_place")
+
+        manip.wait(gripper_open=True, steps=15)
+
+        try:
+            import torch as _torch  # noqa: PLC0415
+
+            _ee_p, _ee_q = pipeline.get_ee_pose()
+            _dev = manip.sim.device
+            _ee_p_np = np.asarray(_ee_p, dtype=np.float64)
+            _ee_q_np = np.asarray(_ee_q, dtype=np.float64)
+            if _ee_p_np.ndim == 2:
+                _ee_p_np = _ee_p_np[0]
+            if _ee_q_np.ndim == 2:
+                _ee_q_np = _ee_q_np[0]
+            _lift_tgt = _torch.tensor(
+                _ee_p_np + np.array([0.0, 0.0, 0.15]),
+                dtype=_torch.float32, device=_dev,
+            ).reshape(-1)
+            _ee_q_t = _torch.tensor(_ee_q_np, dtype=_torch.float32, device=_dev).reshape(-1)
+            manip.move_to_ik_overlay(_lift_tgt, _ee_q_t, steps=40, gripper_open=True, record=False)
+            _settle(8, gripper_open=True)
+            if pipeline.temporal_order_vqa_enabled:
+                pipeline.capture_temporal_order_frame("post_lift_final")
+        except Exception as _lift_e:
+            print(f"    [WARN] post-release lift failed: {_lift_e}")
+
+        _settle(cfg.final_static_steps, gripper_open=True)
+        _run_episode_ar_backfill_if_needed()
+        terminal = {
+            "step": step_idx,
+            "current_tile": current_tile,
+            reason: True,
+            "verifier_pass": ok_place,
+            "verifier": ver,
+        }
+        if ok_place:
+            pipeline.save_execution_video("closed_loop_placement")
+            _record_closed_loop_episode(
+                outcome=reason,
+                success=True,
+                verifier=terminal,
+            )
+            return True
+        pipeline.save_execution_video("closed_loop_placement_failed")
+        _record_closed_loop_episode(
+            outcome=reason,
+            success=False,
+            verifier=terminal,
+        )
+        return False
+
     step_log: List[Dict] = []
     released = False
     wrist_rotated = False  # only rotate once per episode
@@ -517,10 +728,30 @@ def run_closed_loop_placement(
                 pipeline.capture_temporal_order_frame("action_mid_1")
             pipeline.capture_temporal_order_frame(f"settle_{step_idx}")
 
+        if not released and not _verifier_holding(pipeline, object_com_initial=obj_initial):
+            if _object_at_support_height(pipeline, obj_initial):
+                try:
+                    from benchmark.pipeline.execution.holding import SUPPORT_Z_TOL_M
+
+                    obj_z = float(np.asarray(pipeline.get_object_pose(), dtype=np.float64).reshape(-1)[2])
+                    obj0_z = float(np.asarray(obj_initial, dtype=np.float64).reshape(-1)[2])
+                    dz_mm = abs(obj_z - obj0_z) * 1000.0
+                    print(
+                        f"  [ClosedLoop step {step_idx}] Drop detected (Z): "
+                        f"obj_z={obj_z:.4f} m, initial={obj0_z:.4f} m, "
+                        f"Δz={dz_mm:.1f} mm (tol={SUPPORT_Z_TOL_M * 1000:.0f} mm)",
+                        flush=True,
+                    )
+                except Exception:
+                    pass
+            return _finalize_drop_or_release(step_idx, reason="dropped")
+
         if cfg.floating_at_settle:
             from benchmark.pipeline.schedule.at_settle import (
                 FloatingAtSettleContext,
+                SettleQuestionResult,
                 run_floating_at_settle,
+                try_backfill_ar_for_settle,
             )
 
             ar_candidates = []
@@ -529,6 +760,8 @@ def run_closed_loop_placement(
                     cur_snap,
                     snap_history,
                     max_candidates=cfg.max_ar_before_candidates,
+                    step_idx=step_idx,
+                    used_before_ids=used_ar_before_ids,
                 )
 
             # Q7 GT: grasped → in_progress; otherwise verifier (drop / release)
@@ -538,7 +771,7 @@ def run_closed_loop_placement(
                     _ok_q7, _ = _run_verifier()
                     q7_gt = "complete_success" if _ok_q7 else "complete_failure"
 
-            run_floating_at_settle(
+            settle_result = run_floating_at_settle(
                 pipeline,
                 FloatingAtSettleContext(
                     step_idx=step_idx,
@@ -548,10 +781,6 @@ def run_closed_loop_placement(
                     point_labeling=cfg.point_labeling_at_settle,
                     action_recognition=cfg.action_recognition_at_settle and bool(ar_candidates),
                     action_recognition_debug=cfg.action_recognition_debug,
-                    action_recognition_axis_experiment=(
-                        cfg.action_recognition_axis_experiment
-                        or cfg.action_recognition_debug
-                    ),
                     after_snap=cur_snap,
                     before_candidates=ar_candidates,
                     forward_dynamics=cfg.forward_dynamics_at_settle,
@@ -562,7 +791,30 @@ def run_closed_loop_placement(
                 ),
                 point_labeling_rng=np.random.default_rng(43 + step_idx),
                 forward_dynamics_rng=np.random.default_rng(46 + step_idx),
+                used_ar_pair_ids=used_ar_pairs,
+                used_ar_before_ids=used_ar_before_ids,
             )
+            if (
+                cfg.backfill_ar_to_match_fd
+                and cfg.action_recognition_at_settle
+                and settle_result.fd_emitted
+                and not settle_result.ar_emitted
+            ):
+                if try_backfill_ar_for_settle(
+                    pipeline,
+                    after_snap=cur_snap,
+                    snap_history=snap_history,
+                    step_idx=step_idx,
+                    phase=f"closed_loop_settle_{step_idx}",
+                    used_pairs=used_ar_pairs,
+                    used_before_ids=used_ar_before_ids,
+                    debug=cfg.action_recognition_debug,
+                ):
+                    settle_result = SettleQuestionResult(
+                        ar_emitted=True,
+                        fd_emitted=settle_result.fd_emitted,
+                    )
+            settle_question_results.append(settle_result)
         _floating_dt = _time.perf_counter() - _phase_start - _settle_dt
         print(f"  [PHASE_TIME] CL step {step_idx} floating-Qs={_floating_dt:.2f}s", flush=True)
         pre_move_snap = cur_snap
@@ -571,69 +823,7 @@ def run_closed_loop_placement(
 
         if released or not _verifier_holding(pipeline, object_com_initial=obj_initial):
             reason = "released" if released else "dropped"
-            print(f"  [ClosedLoop step {step_idx}] Object {reason} — running verifier")
-            _settle(cfg.wait_after_release_steps, gripper_open=True)
-            ok_place, ver = _run_verifier()
-            print(
-                f"  [ClosedLoop] Drop verifier: {'PASS' if ok_place else 'FAIL'} "
-                f"(criterion={ver.get('placement_criterion')})"
-            )
-            step_log.append({"step": step_idx, "current_tile": current_tile,
-                             reason: True, "verifier_pass": ok_place, "verifier": ver})
-            # Terminal Q7 — definitive GT after extra settle + verifier
-            if cfg.floating_at_settle and cfg.task_completion_at_settle:
-                try:
-                    from benchmark.pipeline.questions.task_completion import run_task_completion_question
-                    run_task_completion_question(
-                        pipeline,
-                        gt_status="complete_success" if ok_place else "complete_failure",
-                        task_description=task_description or cfg.task_description,
-                        phase="terminal",
-                        step_idx=step_idx,
-                    )
-                except Exception as _e:  # noqa: BLE001
-                    print(f"    [WARN] terminal Q7 failed: {_e}")
-            # Capture post_place regardless of success — Q6/Q7 are valid on failed episodes too
-            if pipeline.temporal_order_vqa_enabled:
-                pipeline.capture_temporal_order_frame("post_place")
-
-            # Force gripper fully open regardless of whether the lift succeeds
-            manip.wait(gripper_open=True, steps=15)
-
-            # Lift gripper to expose the placed object for a clean Q6/Q7 final frame
-            try:
-                import torch as _torch  # noqa: PLC0415
-                _ee_p, _ee_q = pipeline.get_ee_pose()
-                _dev = manip.sim.device
-                # get_ee_pose may return all-env batch; take env 0
-                _ee_p_np = np.asarray(_ee_p, dtype=np.float64)
-                _ee_q_np = np.asarray(_ee_q, dtype=np.float64)
-                if _ee_p_np.ndim == 2:
-                    _ee_p_np = _ee_p_np[0]
-                if _ee_q_np.ndim == 2:
-                    _ee_q_np = _ee_q_np[0]
-                # Pass 1D so _ensure_batch_pose broadcasts to [num_envs, 3/4]
-                _lift_tgt = _torch.tensor(
-                    _ee_p_np + np.array([0.0, 0.0, 0.15]),
-                    dtype=_torch.float32, device=_dev,
-                ).reshape(-1)  # [3]
-                _ee_q_t = _torch.tensor(_ee_q_np, dtype=_torch.float32, device=_dev).reshape(-1)  # [4]
-                manip.move_to_ik_overlay(_lift_tgt, _ee_q_t, steps=40,
-                                         gripper_open=True, record=False)
-                _settle(8, gripper_open=True)
-                if pipeline.temporal_order_vqa_enabled:
-                    pipeline.capture_temporal_order_frame("post_lift_final")
-            except Exception as _lift_e:
-                print(f"    [WARN] post-release lift failed: {_lift_e}")
-
-            _settle(cfg.final_static_steps, gripper_open=True)
-            if ok_place:
-                pipeline.save_execution_video("closed_loop_placement")
-                pipeline.execution_history.append({"closed_loop_steps": step_log, "success": True})
-                return True
-            pipeline.execution_history.append({"closed_loop_steps": step_log, "success": False})
-            pipeline.save_execution_video("closed_loop_placement_failed")
-            return False
+            return _finalize_drop_or_release(step_idx, reason=reason)
 
         frame_for_overlay = (
             cur_snap.rgb if cur_snap is not None
@@ -643,6 +833,13 @@ def run_closed_loop_placement(
         overlay = draw_grid_overlay(
             frame_for_overlay, grid_n, current_tile, legal, goal_tiles,
         )
+        com_ground_uv = (
+            _object_com_ground_pixel(pipeline, ground_z)
+            if ground_z is not None
+            else None
+        )
+        if com_ground_uv is not None:
+            _draw_com_ground_marker(overlay, com_ground_uv)
 
         # Build side-by-side image: reference (pre_grasp) on left, current grid overlay on right
         ref_frame = pipeline.temporal_order_frames.get("pre_grasp")
@@ -694,6 +891,7 @@ IMPORTANT rules before releasing:
 - The object MUST have been visibly moved from its original position to {screen_goal}.
 - Do NOT release if the object appears to be at the same position as in the reference image — it must have traveled a clear distance across the screen.
 - Only release when the object is clearly on the other side of the screen compared to where it started.
+- {_CLOSED_LOOP_FOV_HINT}
 
 Return JSON only:
 {{"release": true or false, "reason": "<one sentence>"}}"""
@@ -776,6 +974,7 @@ Task: {task_description}
 Compare the object orientation in **grasping** vs **current**. Should the robot wrist rotate
 to progress the task (e.g. counter-clockwise / clockwise rotation)?
 CW = clockwise when viewed from above (camera), CCW = counterclockwise, no = no rotation needed.
+- {_CLOSED_LOOP_FOV_HINT}
 
 Return JSON only:
 {{"rotation": "CW" or "CCW" or "no", "reason": "<one sentence>"}}"""
@@ -785,6 +984,7 @@ Return JSON only:
                 print(f"  [ClosedLoop step {step_idx}] wrist_rotation={rotation_decision}")
 
                 if rotation_decision in ("CW", "CCW"):
+                    pipeline.last_wrist_rotation_decision = rotation_decision
                     delta = -cfg.wrist_rotation_deg if rotation_decision == "CW" else cfg.wrist_rotation_deg
                     cur_quat_np = ee_quat_current[0].cpu().numpy()
                     new_quat_np = _rotate_quat_around_approach(cur_quat_np, delta)
@@ -792,26 +992,10 @@ Return JSON only:
                     ee_pos_now = np.asarray(pipeline.get_ee_pose()[0], dtype=np.float64).flatten()[:3]
                     _move_world(ee_pos_now, f"wrist_{rotation_decision}", gripper_open=False, wait_steps=cfg.move_wait_steps)
                     wrist_rotated = True
-                    if cfg.floating_at_settle and cfg.action_recognition_at_settle and pre_move_snap is not None:
-                        from benchmark.pipeline.schedule.at_settle import run_ar_from_snaps
-
-                        post_rot_snap = capture_settle_snapshot(pipeline)
-                        if post_rot_snap is not None:
-                            run_ar_from_snaps(
-                                pipeline,
-                                pre_move_snap,
-                                post_rot_snap,
-                                move_phase=f"wrist_{rotation_decision}_s{step_idx}",
-                                step_idx=step_idx,
-                                pair_gap_substeps=1,
-                                debug=cfg.action_recognition_debug,
-                                axis_experiment=(
-                                    cfg.action_recognition_axis_experiment
-                                    or cfg.action_recognition_debug
-                                ),
-                            )
-                            prev_snap = post_rot_snap
-                            _record_snap(f"wrist_{rotation_decision}_s{step_idx}", post_rot_snap)
+                    post_rot_snap = capture_settle_snapshot(pipeline)
+                    if post_rot_snap is not None:
+                        prev_snap = post_rot_snap
+                        _record_snap(f"wrist_{rotation_decision}_s{step_idx}", post_rot_snap)
                     # Recalculate current_tile from updated object COM after rotation.
                     try:
                         _obj_com_w = pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
@@ -837,6 +1021,7 @@ Return JSON only:
                         "delta_deg": delta,
                         "raw_response": rotation_response,
                     })
+                    step_record["wrist_rotation"] = rotation_decision
                     pipeline.question_history.append(step_record)
                     step_log.append(step_record)
                     continue
@@ -857,6 +1042,8 @@ Task: {task_description}
 Current cell (highlighted yellow): {current_tile}
 You may ONLY move to one of these neighbors (green) or stay: {legal_str}{history_block}
 
+A magenta cross shows where the object's center of mass projects onto the ground in the camera view.
+
 Return JSON only:
 {{
   "move": "<tile label or stay>",
@@ -867,7 +1054,8 @@ Return JSON only:
 Rules:
 - "move" must be exactly one legal 2D neighbor or "stay" (no diagonal unless listed).
 - Use the camera/screen view: left/right are directions in the image.
-- Move toward the goal: {screen_goal} — prioritize moves that bring the object closer to that side of the screen."""
+- Move toward the goal: {screen_goal} — prioritize moves that bring the object closer to that side of the screen.
+- {_CLOSED_LOOP_FOV_HINT}"""
 
         # The move prompt already embeds episode history textually via
         # history_block; conversational VLM history would be redundant + slow
@@ -899,7 +1087,9 @@ Rules:
 
         # ── QUERY 3: keypoint within target tile ──────────────────────────
         tile_candidates = _sample_tile_keypoints(move, rgb.shape, depth_2d, grid_n, num_samples=4)
-        tile_annotated = _annotate_tile_keypoints(overlay.copy(), tile_candidates)
+        tile_annotated = _annotate_tile_keypoints(
+            overlay.copy(), tile_candidates, com_ground_uv=com_ground_uv,
+        )
         pipeline._save_image(tile_annotated, f"closed_loop_step_{step_idx}_tile_{move}_keypoints")
         _color_names = ["red", "green", "blue", "yellow"]
         _color_desc = ", ".join(
@@ -907,10 +1097,12 @@ Rules:
         )
         kp_prompt = f"""The robot is moving to tile {move}.
 The image shows {len(tile_candidates)} candidate placement keypoints ({_color_desc}) within that tile.
+A magenta cross marks where the object's center of mass projects onto the ground in the camera view.
 
 Task: {task_description}
 
 Which dot (0={_color_names[0]}, 1={_color_names[1]}, 2={_color_names[2]}, 3={_color_names[3]}) should the object be placed at?
+- {_CLOSED_LOOP_FOV_HINT}
 Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
         kp_response = pipeline._query_vlm(tile_annotated, kp_prompt, use_history=False)
         kp_idx = 0
@@ -948,34 +1140,10 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
         current_tile = move
         ee_pos, ee_quat = pipeline.get_ee_pose()
 
-        # Q4 after each grid move: pre-move settle vs post-move (extra Q4 beyond settle-level).
-        if cfg.floating_at_settle and cfg.action_recognition_at_settle and pre_move_snap is not None:
-            from benchmark.pipeline.schedule.at_settle import run_ar_from_snaps
-
-            import time as _time
-
-            _t0 = _time.perf_counter()
-            post_move_snap = capture_settle_snapshot(pipeline)
-            if post_move_snap is not None:
-                run_ar_from_snaps(
-                    pipeline,
-                    pre_move_snap,
-                    post_move_snap,
-                    move_phase=f"closed_loop_move_{step_idx}",
-                    step_idx=step_idx,
-                    pair_gap_substeps=1,
-                    debug=cfg.action_recognition_debug,
-                    axis_experiment=(
-                        cfg.action_recognition_axis_experiment or cfg.action_recognition_debug
-                    ),
-                )
-                prev_snap = post_move_snap
-                _record_snap(f"closed_loop_move_{step_idx}", post_move_snap)
-            print(
-                f"    [PHASE_TIME]   action_recognition(Q4 post-move)="
-                f"{_time.perf_counter() - _t0:.2f}s",
-                flush=True,
-            )
+        post_move_snap = capture_settle_snapshot(pipeline)
+        if post_move_snap is not None:
+            prev_snap = post_move_snap
+            _record_snap(f"closed_loop_move_{step_idx}", post_move_snap)
 
     print("  [ERROR] closed_loop: max_steps exhausted")
     # Fallback: capture any frames still missing so Q6/Q7 have something to work with
@@ -984,6 +1152,7 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
             pipeline.capture_temporal_order_frame("action_mid_2")
         if "post_place" not in pipeline.temporal_order_frames:
             pipeline.capture_temporal_order_frame("post_place")
-    pipeline.execution_history.append({"closed_loop_steps": step_log, "success": False})
+    _run_episode_ar_backfill_if_needed()
+    _record_closed_loop_episode(outcome="max_steps", success=False)
     pipeline.save_execution_video("closed_loop_placement_failed")
     return False

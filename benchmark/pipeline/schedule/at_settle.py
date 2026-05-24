@@ -34,6 +34,8 @@ class SettleSnapshot:
     robot_mask_frac: float = 0.0
     object_visible: bool = True
     robot_mask: Optional[np.ndarray] = None
+    # True = fingers closed, False = open; used to avoid Q4 pairs across grasp/release.
+    gripper_closed: Optional[bool] = None
 
 
 @dataclass
@@ -43,6 +45,23 @@ class ArBeforeCandidate:
     phase: str
     snap: SettleSnapshot
     gap: int = 1
+
+
+@dataclass
+class ArBackfillPair:
+    """One before→after snapshot pair for Q4 backfill."""
+
+    before: ArBeforeCandidate
+    after: SettleSnapshot
+    after_phase: str
+
+
+@dataclass
+class SettleQuestionResult:
+    """Which floating question families actually emitted at one settle."""
+
+    ar_emitted: bool = False
+    fd_emitted: bool = False
 
 
 @dataclass
@@ -83,7 +102,6 @@ class FloatingAtSettleContext:
     task_completion_gt: str = "in_progress"  # "in_progress" / "complete_success" / "complete_failure"
     # Save Q4 debug panels (3-panel: before+dot / after+dot / before+arrows)
     action_recognition_debug: bool = False
-    action_recognition_axis_experiment: bool = False
     # Current settle snapshot (rgb/ee/tip/uv already synced); avoids re-read in Q4.
     after_snap: Optional[SettleSnapshot] = None
     # Optional Q4 phase labels for gap-1 / gap-2 before frames (e.g. grasping, post_grasp).
@@ -93,25 +111,262 @@ class FloatingAtSettleContext:
     before_candidates: List[ArBeforeCandidate] = field(default_factory=list)
 
 
+def _gripper_states_compatible(
+    before: SettleSnapshot,
+    after: SettleSnapshot,
+) -> bool:
+    """Reject Q4 pairs that span a gripper open/close change."""
+    b = before.gripper_closed
+    a = after.gripper_closed
+    if b is None or a is None:
+        return True
+    return b == a
+
+
 def build_settle_ar_candidates(
     cur_snap: SettleSnapshot,
     snap_history: List[Tuple[str, SettleSnapshot]],
     *,
     max_candidates: int = 8,
+    step_idx: Optional[int] = None,
+    used_before_ids: Optional[set[int]] = None,
 ) -> List[ArBeforeCandidate]:
     """Build deduped before→current settle Q4 pairs, most-recent history first."""
+    used_before = used_before_ids or set()
     seen: set[int] = set()
     out: List[ArBeforeCandidate] = []
     cur_id = id(cur_snap)
-    for phase, snap in reversed(snap_history):
+
+    def _append(phase: str, snap: SettleSnapshot, gap: int) -> bool:
         sid = id(snap)
-        if sid == cur_id or sid in seen:
-            continue
+        if sid == cur_id or sid in seen or sid in used_before:
+            return False
+        if not _gripper_states_compatible(snap, cur_snap):
+            return False
         seen.add(sid)
-        out.append(ArBeforeCandidate(phase=phase, snap=snap, gap=len(out) + 1))
+        out.append(ArBeforeCandidate(phase=phase, snap=snap, gap=gap))
+        return True
+
+    # Prefer the immediately previous closed-loop settle (1:1 with per-step Q5).
+    if step_idx is not None and int(step_idx) > 0:
+        prev_label = f"closed_loop_settle_{int(step_idx) - 1}"
+        for phase, snap in reversed(snap_history):
+            if phase == prev_label:
+                _append(phase, snap, 1)
+                break
+
+    for phase, snap in reversed(snap_history):
         if len(out) >= max(1, int(max_candidates)):
             break
+        _append(phase, snap, len(out) + 1)
     return out
+
+
+def _ar_pair_key(before: SettleSnapshot, after: SettleSnapshot) -> Tuple[int, int]:
+    return (id(before), id(after))
+
+
+def build_ar_backfill_pairs(
+    snap_history: List[Tuple[str, SettleSnapshot]],
+    after_snap: SettleSnapshot,
+    used_pairs: set[Tuple[int, int]],
+    *,
+    after_phase_label: str = "backfill_settle",
+    used_before_ids: Optional[set[int]] = None,
+    include_cross_history: bool = False,
+) -> List[ArBackfillPair]:
+    """
+    Extra before→after pairs when settle Q4 failed but Q5 ran.
+
+    Default (settle backfill): historical before → current after only, so Q4
+    matches the same moment as Q5 at that settle.
+
+    Episode backfill may set ``include_cross_history=True`` for unused
+    chronological pairs anywhere in the episode.
+    """
+    out: List[ArBackfillPair] = []
+    seen: set[Tuple[int, int]] = set()
+    used_before = used_before_ids or set()
+    hist = list(snap_history)
+    n = len(hist)
+    cur_id = id(after_snap)
+
+    for i in range(n - 1, -1, -1):
+        phase_b, snap_b = hist[i]
+        key = _ar_pair_key(snap_b, after_snap)
+        if key[0] == cur_id or key in used_pairs or key in seen:
+            continue
+        if id(snap_b) in used_before:
+            continue
+        if not _gripper_states_compatible(snap_b, after_snap):
+            continue
+        seen.add(key)
+        out.append(
+            ArBackfillPair(
+                before=ArBeforeCandidate(phase=phase_b, snap=snap_b, gap=n - i),
+                after=after_snap,
+                after_phase=after_phase_label,
+            )
+        )
+
+    if not include_cross_history:
+        return out
+
+    cross: List[Tuple[int, ArBackfillPair]] = []
+    for j in range(n - 1, 0, -1):
+        phase_a, snap_a = hist[j]
+        for i in range(j - 1, -1, -1):
+            phase_b, snap_b = hist[i]
+            key = _ar_pair_key(snap_b, snap_a)
+            if key in used_pairs or key in seen:
+                continue
+            if id(snap_b) in used_before:
+                continue
+            if not _gripper_states_compatible(snap_b, snap_a):
+                continue
+            seen.add(key)
+            cross.append(
+                (
+                    j,
+                    ArBackfillPair(
+                        before=ArBeforeCandidate(phase=phase_b, snap=snap_b, gap=j - i),
+                        after=snap_a,
+                        after_phase=phase_a,
+                    ),
+                )
+            )
+    cross.sort(key=lambda item: (item[1].before.gap, -item[0]))
+    out.extend(pair for _, pair in cross)
+    return out
+
+
+def build_episode_ar_backfill_pairs(
+    snap_history: List[Tuple[str, SettleSnapshot]],
+    used_pairs: set[Tuple[int, int]],
+    *,
+    used_before_ids: Optional[set[int]] = None,
+) -> List[ArBackfillPair]:
+    """All unused chronological pairs in snap history (recent + short gap first)."""
+    used_before = used_before_ids or set()
+    hist = list(snap_history)
+    pairs: List[Tuple[int, ArBackfillPair]] = []
+    seen: set[Tuple[int, int]] = set()
+    for j in range(len(hist) - 1, 0, -1):
+        phase_a, snap_a = hist[j]
+        for i in range(j - 1, -1, -1):
+            phase_b, snap_b = hist[i]
+            key = _ar_pair_key(snap_b, snap_a)
+            if key in used_pairs or key in seen:
+                continue
+            if id(snap_b) in used_before:
+                continue
+            if not _gripper_states_compatible(snap_b, snap_a):
+                continue
+            seen.add(key)
+            pairs.append(
+                (
+                    j,
+                    ArBackfillPair(
+                        before=ArBeforeCandidate(phase=phase_b, snap=snap_b, gap=j - i),
+                        after=snap_a,
+                        after_phase=phase_a,
+                    ),
+                )
+            )
+    pairs.sort(key=lambda item: (item[1].before.gap, -item[0]))
+    return [pair for _, pair in pairs]
+
+
+def _register_ar_pair(
+    used_pairs: Optional[set[Tuple[int, int]]],
+    before: SettleSnapshot,
+    after: SettleSnapshot,
+    used_before_ids: Optional[set[int]] = None,
+) -> None:
+    if used_pairs is not None:
+        used_pairs.add(_ar_pair_key(before, after))
+    if used_before_ids is not None:
+        used_before_ids.add(id(before))
+
+
+def try_backfill_ar_for_settle(
+    pipeline: Any,
+    *,
+    after_snap: SettleSnapshot,
+    snap_history: List[Tuple[str, SettleSnapshot]],
+    step_idx: int,
+    phase: str = "backfill_settle",
+    used_pairs: Optional[set[Tuple[int, int]]] = None,
+    used_before_ids: Optional[set[int]] = None,
+    debug: bool = False,
+) -> bool:
+    """Emit one Q4 from extended snapshot pairs when settle Q4 failed but Q5 ran."""
+    for pair in build_ar_backfill_pairs(
+        snap_history,
+        after_snap,
+        used_pairs or set(),
+        after_phase_label=phase,
+        used_before_ids=used_before_ids,
+        include_cross_history=False,
+    ):
+        if run_ar_from_snaps(
+            pipeline,
+            pair.before.snap,
+            pair.after,
+            move_phase=phase,
+            step_idx=step_idx,
+            pair_gap_substeps=pair.before.gap,
+            debug=debug,
+            quiet=True,
+        ):
+            _register_ar_pair(used_pairs, pair.before.snap, pair.after, used_before_ids)
+            print(
+                f"    [INFO] Q4 backfill at step {step_idx}: "
+                f"{pair.before.phase} -> {pair.after_phase} (gap={pair.before.gap})",
+                flush=True,
+            )
+            return True
+    return False
+
+
+def try_backfill_ar_episode(
+    pipeline: Any,
+    snap_history: List[Tuple[str, SettleSnapshot]],
+    deficit: int,
+    *,
+    used_pairs: Optional[set[Tuple[int, int]]] = None,
+    used_before_ids: Optional[set[int]] = None,
+    debug: bool = False,
+) -> int:
+    """Emit up to ``deficit`` extra Q4 questions from unused history pairs."""
+    if deficit <= 0:
+        return 0
+    emitted = 0
+    for pair in build_episode_ar_backfill_pairs(
+        snap_history,
+        used_pairs or set(),
+        used_before_ids=used_before_ids,
+    ):
+        if emitted >= deficit:
+            break
+        if run_ar_from_snaps(
+            pipeline,
+            pair.before.snap,
+            pair.after,
+            move_phase=f"backfill_{pair.before.phase}_to_{pair.after_phase}",
+            step_idx=9000 + emitted,
+            pair_gap_substeps=pair.before.gap,
+            debug=debug,
+            quiet=True,
+        ):
+            _register_ar_pair(used_pairs, pair.before.snap, pair.after, used_before_ids)
+            emitted += 1
+            print(
+                f"    [INFO] Q4 episode backfill #{emitted}: "
+                f"{pair.before.phase} -> {pair.after_phase} (gap={pair.before.gap})",
+                flush=True,
+            )
+    return emitted
 
 
 def _legacy_before_candidates(
@@ -207,7 +462,9 @@ def run_floating_at_settle(
     task_key: str = "",
     point_labeling_rng: Optional[np.random.Generator] = None,
     forward_dynamics_rng: Optional[np.random.Generator] = None,
-) -> bool:
+    used_ar_pair_ids: Optional[set[Tuple[int, int]]] = None,
+    used_ar_before_ids: Optional[set[int]] = None,
+) -> SettleQuestionResult:
     """
     Run floating question families on a **stable** frame (never inside IK substeps).
 
@@ -225,7 +482,6 @@ def run_floating_at_settle(
 
     # --- Action recognition: try every before-frame in the candidate pool ---
     ar_emitted = False
-    ar_emit_count = 0
     ar_freq = max(1, int(getattr(pipeline, "action_recognition_frequency", 1)))
     run_ar_this_settle = ctx.action_recognition and (int(ctx.step_idx) % ar_freq == 0)
     if run_ar_this_settle:
@@ -238,30 +494,24 @@ def run_floating_at_settle(
                     after_snap = capture_settle_snapshot(pipeline)
                 if after_snap is None:
                     raise RuntimeError("Q4 after snapshot failed")
-                print(
-                    f"    [INFO] Q4 candidate pool size={len(candidates)} "
-                    f"(settle step={ctx.step_idx})",
-                    flush=True,
-                )
                 for cand in candidates:
+                    if id(cand.snap) in (used_ar_before_ids or set()):
+                        continue
                     if run_ar_from_snaps(
                         pipeline,
                         cand.snap,
                         after_snap,
-                        move_phase=cand.phase,
+                        move_phase=ctx.phase or cand.phase,
                         step_idx=ctx.step_idx,
                         pair_gap_substeps=cand.gap,
                         debug=ctx.action_recognition_debug,
-                        axis_experiment=ctx.action_recognition_axis_experiment,
+                        quiet=True,
                     ):
-                        ar_emit_count += 1
-                ar_emitted = ar_emit_count > 0
-                if ar_emit_count > 1:
-                    print(
-                        f"    [INFO] Q4 emitted {ar_emit_count}/{len(candidates)} "
-                        f"from settle candidate pool",
-                        flush=True,
-                    )
+                        _register_ar_pair(
+                            used_ar_pair_ids, cand.snap, after_snap, used_ar_before_ids,
+                        )
+                        ar_emitted = True
+                        break
             except Exception as e:  # noqa: BLE001
                 print(f"    [WARN] settle action recognition: {e}")
             print(f"    [PHASE_TIME]   action_recognition(Q4)={_time.perf_counter()-_t0:.2f}s", flush=True)
@@ -292,11 +542,13 @@ def run_floating_at_settle(
         print(f"    [PHASE_TIME]   point_labeling(Q3)={_time.perf_counter()-_t0:.2f}s", flush=True)
 
     # --- Forward dynamics (counterfactual EE nudges; snapshot restore) ---
+    fd_emitted = False
     if ctx.forward_dynamics:
         run_fd = (not ctx.forward_dynamics_only_first) or ctx.step_idx == 0
         if ctx.pair_ar_with_fd and ctx.action_recognition:
             run_fd = run_fd and run_ar_this_settle and ar_emitted
         if run_fd:
+            fd_emitted = True
             _t0 = _time.perf_counter()
             try:
                 from benchmark.pipeline.questions.forward_dynamics.question import run_batched_forward_dynamics
@@ -332,7 +584,7 @@ def run_floating_at_settle(
             print(f"    [WARN] settle task completion: {e}")
         print(f"    [PHASE_TIME]   task_completion(Q7)={_time.perf_counter()-_t0:.2f}s", flush=True)
 
-    return ar_emitted
+    return SettleQuestionResult(ar_emitted=ar_emitted, fd_emitted=fd_emitted)
 
 
 def run_ar_from_snaps(
@@ -344,9 +596,16 @@ def run_ar_from_snaps(
     step_idx: int,
     pair_gap_substeps: int = 1,
     debug: bool = False,
-    axis_experiment: bool = False,
+    quiet: bool = False,
 ) -> bool:
     """Run Q4 from two settle snapshots (returns True if emitted)."""
+    if not _gripper_states_compatible(before, after):
+        if not quiet:
+            print(
+                f"    [INFO] Q4 skip ({move_phase}): gripper open/close changed between frames",
+                flush=True,
+            )
+        return False
     try:
         from benchmark.pipeline.questions.action_recognition import run_action_recognition_question
 
@@ -367,17 +626,18 @@ def run_ar_from_snaps(
                 debug=debug,
                 ee_quat_before=before.ee_quat,
                 ee_quat_after=after.ee_quat,
-                axis_experiment=axis_experiment,
                 robot_mask_frac_before=before.robot_mask_frac,
                 object_visible_before=before.object_visible,
                 robot_mask_before=before.robot_mask,
                 robot_mask_frac_after=after.robot_mask_frac,
                 object_visible_after=after.object_visible,
                 robot_mask_after=after.robot_mask,
+                quiet=quiet,
             )
         )
     except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] settle action recognition ({move_phase}): {e}")
+        if not quiet:
+            print(f"    [WARN] settle action recognition ({move_phase}): {e}")
         return False
 
 
@@ -393,6 +653,7 @@ def capture_settle_snapshot(
             _mask_visibility_stats,
             _project_to_pixel,
         )
+        from benchmark.pipeline.execution.holding import gripper_is_closed
         from benchmark.pipeline.sim_render_sync import flush_settle_camera
 
         manip = getattr(pipeline, "manip", None)
@@ -420,6 +681,7 @@ def capture_settle_snapshot(
             anchor_label="tip",
             robot_mask_frac=robot_frac, object_visible=obj_vis,
             robot_mask=robot_mask,
+            gripper_closed=bool(gripper_is_closed(pipeline)),
         )
     except Exception:
         return None

@@ -63,7 +63,6 @@ def run(
     action_recognition_flag: bool = False,
     action_recognition_frequency: int = 1,
     action_recognition_debug: bool = False,
-    action_recognition_axis_experiment: bool = False,
     closed_loop_placement: bool = False,
     closed_loop_max_steps: int = 8,
     closed_loop_grid_n: int = 8,
@@ -125,7 +124,6 @@ def run(
     pipeline.action_recognition_flag = bool(action_recognition_flag)
     pipeline.action_recognition_frequency = int(action_recognition_frequency)
     pipeline.action_recognition_debug = bool(action_recognition_debug)
-    pipeline.action_recognition_axis_experiment = bool(action_recognition_axis_experiment)
     pipeline.settle_scene = scene
     pipeline.settle_task_config = task_config
     pipeline.settle_task_key = key
@@ -307,9 +305,6 @@ def run(
                 point_labeling_at_settle=True,
                 action_recognition_at_settle=True,
                 action_recognition_debug=bool(action_recognition_debug),
-                action_recognition_axis_experiment=(
-                    bool(action_recognition_axis_experiment) or bool(action_recognition_debug)
-                ),
                 forward_dynamics_at_settle=True,
                 min_steps_before_release=2,
                 task_completion_at_settle=True,

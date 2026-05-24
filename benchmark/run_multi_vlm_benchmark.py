@@ -69,7 +69,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--forward-dynamics-debug", action="store_true")
     parser.add_argument("--action-recognition", action="store_true")
     parser.add_argument("--action-recognition-debug", action="store_true")
-    parser.add_argument("--action-recognition-axis-experiment", action="store_true")
     parser.add_argument("--action-recognition-frequency", type=int, default=1)
     parser.add_argument("--floating-at-settle", action="store_true")
     parser.add_argument("--skip-vlm-health", action="store_true")
@@ -129,7 +128,6 @@ def main() -> None:
             action_recognition_flag=bool(args.action_recognition),
             action_recognition_frequency=int(args.action_recognition_frequency),
             action_recognition_debug=bool(args.action_recognition_debug),
-            action_recognition_axis_experiment=bool(args.action_recognition_axis_experiment),
             closed_loop_placement=bool(args.closed_loop_placement),
             closed_loop_max_steps=int(args.closed_loop_max_steps or 8),
             closed_loop_grid_n=int(args.closed_loop_grid_n or 8),

@@ -60,13 +60,6 @@ def _approach_axis_world(quat_wxyz: np.ndarray) -> np.ndarray:
     return axis / (n + 1e-12)
 
 
-def _rotation_world(quat_wxyz: np.ndarray) -> np.ndarray:
-    import transforms3d
-
-    q = np.asarray(quat_wxyz, dtype=np.float64).reshape(4)
-    return transforms3d.quaternions.quat2mat(q)
-
-
 def _gripper_tip_from_ee(
     ee_pos: np.ndarray,
     ee_quat: np.ndarray,
@@ -77,25 +70,6 @@ def _gripper_tip_from_ee(
     pos = np.asarray(ee_pos, dtype=np.float64).reshape(3)
     quat = np.asarray(ee_quat, dtype=np.float64).reshape(4)
     return pos + _approach_axis_world(quat) * float(offset_m)
-
-
-def _tip_spec_for_label(label: str) -> Optional[tuple[int, float, float]]:
-    """Map experiment label -> (axis_col, sign, offset_m). None for sim-only labels."""
-    d = FRANKA_FINGER_JOINT_OFFSET_M
-    d_tip = FRANKA_GRIPPER_TIP_OFFSET_M
-    table: dict[str, tuple[int, float, float]] = {
-        "0": (2, 0.0, 0.0),
-        "Xp": (0, 1.0, d), "Xm": (0, -1.0, d),
-        "Yp": (1, 1.0, d), "Ym": (1, -1.0, d),
-        "Zp": (2, 1.0, d), "Zm": (2, -1.0, d),
-        "Z105": (2, 1.0, FRANKA_GRIPPER_TIP_OFFSET_M),
-        "Z112": (2, 1.0, 0.112249),
-        "Z107": (2, 1.0, 0.107),
-        "Z150": (2, 1.0, 0.150),
-        "Z103": (2, 1.0, 0.1034),
-        "Z165": (2, 1.0, 0.1654),
-    }
-    return table.get(label)
 
 
 def _mask_visibility_stats(
@@ -146,19 +120,6 @@ def _uv_on_robot_mask(
 def _is_robot_dominated_no_object(robot_mask_frac: float, object_visible: bool) -> bool:
     """Skip frame: robot covers >50% image and manipulated object mask is empty."""
     return robot_mask_frac > 0.5 and not object_visible
-
-
-def _get_grasptarget_world(pipeline: Any) -> Optional[np.ndarray]:
-    try:
-        names = [str(n) for n in pipeline.robot.body_names]
-        gi = next((i for i, n in enumerate(names) if "grasptarget" in n.lower()), None)
-        if gi is not None:
-            return (
-                pipeline.robot.data.body_state_w[0, gi, :3].cpu().numpy().astype(np.float64)
-            )
-    except Exception:  # noqa: BLE001
-        pass
-    return None
 
 
 def _get_finger_bodies_world(pipeline: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
@@ -212,289 +173,6 @@ def _get_fingertip_world(pipeline: Any) -> Optional[np.ndarray]:
         return None
 
 
-def _tip_anchor_candidates(
-    ee: np.ndarray,
-    quat: np.ndarray,
-    *,
-    pipeline: Any = None,
-    include_sim_bodies: bool = False,
-) -> list[tuple[str, str, np.ndarray]]:
-    """Return [(short_label, description, world_xyz), ...] for axis experiments."""
-    ee = np.asarray(ee, dtype=np.float64).reshape(3)
-    R = _rotation_world(quat)
-    d = FRANKA_FINGER_JOINT_OFFSET_M
-    d_tip = FRANKA_GRIPPER_TIP_OFFSET_M
-    cands: list[tuple[str, str, np.ndarray]] = [
-        ("0", "EE center", ee.copy()),
-        ("Xp", f"EE + X * {d}", ee + R[:, 0] * d),
-        ("Xm", f"EE - X * {d}", ee - R[:, 0] * d),
-        ("Yp", f"EE + Y * {d}", ee + R[:, 1] * d),
-        ("Ym", f"EE - Y * {d}", ee - R[:, 1] * d),
-        ("Zp", f"EE + Z * {d}  [finger joint]", ee + R[:, 2] * d),
-        ("Zm", f"EE - Z * {d}", ee - R[:, 2] * d),
-        ("Z105", f"EE + Z * {FRANKA_GRIPPER_TIP_OFFSET_M:.4f}  [GraspGen TCP]", ee + R[:, 2] * FRANKA_GRIPPER_TIP_OFFSET_M),
-        ("Z112", f"EE + Z * 0.1122  [mesh max]", ee + R[:, 2] * 0.112249),
-        ("Z107", "EE + Z * 0.107  [IK offset]", ee + R[:, 2] * 0.107),
-        ("Z150", "EE + Z * 0.150  [MuJoCo TCP]", ee + R[:, 2] * 0.150),
-        ("Z103", "EE + Z * 0.1034", ee + R[:, 2] * 0.1034),
-        ("Z165", "EE + Z * 0.1654  [0.107+0.0584]", ee + R[:, 2] * 0.1654),
-    ]
-    if include_sim_bodies and pipeline is not None:
-        pair = _get_finger_bodies_world(pipeline)
-        if pair is not None:
-            cands.append(("Fm", "finger midpoint (sim)", (pair[0] + pair[1]) / 2.0))
-            cands.append(("Fl", "left finger body (sim)", pair[0]))
-            cands.append(("Fr", "right finger body (sim)", pair[1]))
-        gt = _get_grasptarget_world(pipeline)
-        if gt is not None:
-            cands.append(("GT", "grasptarget body (sim)", gt))
-    return cands
-
-
-def _annotate_records_on_mask(
-    records: list[dict],
-    robot_mask: Optional[np.ndarray],
-) -> None:
-    for rec in records:
-        uv = rec.get("uv")
-        if uv is None:
-            rec["on_robot_mask"] = False
-        else:
-            on = _uv_on_robot_mask(np.asarray(uv, dtype=np.float64), robot_mask)
-            rec["on_robot_mask"] = bool(on) if on is not None else None
-
-
-def _rank_eef_candidates_on_mask(records: list[dict]) -> list[str]:
-    """EEF+axis labels that land on robot mask, EEF labels first."""
-    eef_labels = []
-    sim_labels = []
-    for rec in records:
-        if not rec.get("on_robot_mask"):
-            continue
-        label = str(rec.get("label", ""))
-        if _tip_spec_for_label(label) is not None and label != "0":
-            eef_labels.append(label)
-        elif label in ("Fm", "Fl", "Fr", "GT"):
-            sim_labels.append(label)
-    return eef_labels + sim_labels
-
-
-def _draw_axis_experiment_frame(
-    rgb: np.ndarray,
-    ee: np.ndarray,
-    quat: np.ndarray,
-    pipeline: Any,
-    *,
-    title: str,
-    include_sim_bodies: bool,
-    uv_snap: Optional[np.ndarray] = None,
-    robot_mask: Optional[np.ndarray] = None,
-) -> tuple[np.ndarray, list[dict]]:
-    """Draw all anchor candidates on one RGB frame; return (image, uv records)."""
-    img = cv2.cvtColor(np.asarray(rgb, dtype=np.uint8).copy(), cv2.COLOR_RGB2BGR)
-    h, w = img.shape[:2]
-    palette = [
-        (0, 255, 255), (255, 0, 255), (0, 165, 255), (255, 255, 0),
-        (0, 255, 0), (255, 128, 0), (128, 255, 128), (200, 100, 255),
-        (100, 255, 255), (255, 100, 100), (180, 180, 255), (255, 180, 180),
-        (120, 220, 120), (220, 120, 220), (80, 200, 240),
-    ]
-    records: list[dict] = []
-    for i, (label, desc, p_w) in enumerate(
-        _tip_anchor_candidates(
-            ee, quat, pipeline=pipeline, include_sim_bodies=include_sim_bodies
-        )
-    ):
-        uv = _project_to_pixel(pipeline, p_w)
-        rec: dict = {"label": label, "desc": desc, "world": p_w.tolist()}
-        if uv is None:
-            rec["uv"] = None
-            records.append(rec)
-            continue
-        rec["uv"] = [round(float(uv[0]), 1), round(float(uv[1]), 1)]
-        records.append(rec)
-        color = palette[i % len(palette)]
-        x = int(round(float(np.clip(uv[0], 4, w - 5))))
-        y = int(round(float(np.clip(uv[1], 4, h - 5))))
-        cv2.circle(img, (x, y), 9, (255, 255, 255), -1)
-        cv2.circle(img, (x, y), 7, color, -1)
-        cv2.putText(
-            img, label, (x + 10, y - 6),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 2, cv2.LINE_AA,
-        )
-
-    if uv_snap is not None:
-        sx = int(round(float(np.clip(uv_snap[0], 4, w - 5))))
-        sy = int(round(float(np.clip(uv_snap[1], 4, h - 5))))
-        cv2.drawMarker(img, (sx, sy), (255, 255, 255), cv2.MARKER_CROSS, 16, 2)
-        cv2.putText(
-            img, "snap", (sx + 10, sy + 14),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2, cv2.LINE_AA,
-        )
-        records.append({
-            "label": "snap",
-            "desc": "synced snapshot uv (white cross)",
-            "uv": [round(float(uv_snap[0]), 1), round(float(uv_snap[1]), 1)],
-        })
-
-    _annotate_records_on_mask(records, robot_mask)
-    for rec in records:
-        if rec.get("on_robot_mask"):
-            label = str(rec["label"])
-            # highlight on-mask candidates with green ring
-            uv = rec.get("uv")
-            if uv is not None:
-                x = int(round(float(np.clip(uv[0], 4, w - 5))))
-                y = int(round(float(np.clip(uv[1], 4, h - 5))))
-                cv2.circle(img, (x, y), 11, (0, 255, 0), 2)
-
-    cv2.putText(img, title, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB), records
-
-
-def _build_axis_experiment_panel(
-    pipeline: Any,
-    rgb_before: np.ndarray,
-    rgb_after: np.ndarray,
-    ee_before: np.ndarray,
-    ee_quat_before: np.ndarray,
-    ee_after: np.ndarray,
-    ee_quat_after: np.ndarray,
-    uv_before: Optional[np.ndarray] = None,
-    uv_after: Optional[np.ndarray] = None,
-    robot_mask_before: Optional[np.ndarray] = None,
-    robot_mask_after: Optional[np.ndarray] = None,
-    thumb_h: int = 420,
-    thumb_w: int = 560,
-) -> tuple[np.ndarray, dict]:
-    """Side-by-side BEFORE/AFTER axis experiment + legend strip."""
-    before_img, before_recs = _draw_axis_experiment_frame(
-        rgb_before, ee_before, ee_quat_before, pipeline,
-        title="BEFORE — pick the label on fingertips",
-        include_sim_bodies=False,
-        uv_snap=uv_before,
-        robot_mask=robot_mask_before,
-    )
-    after_img, after_recs = _draw_axis_experiment_frame(
-        rgb_after, ee_after, ee_quat_after, pipeline,
-        title="AFTER — sim bodies included on right",
-        include_sim_bodies=True,
-        uv_snap=uv_after,
-        robot_mask=robot_mask_after,
-    )
-    b = cv2.resize(before_img, (thumb_w, thumb_h))
-    a = cv2.resize(after_img, (thumb_w, thumb_h))
-    panel = np.vstack([b, a])
-
-    legend_h = max(220, 18 * len(before_recs))
-    legend = np.full((legend_h, thumb_w * 2, 3), 240, dtype=np.uint8)
-    y = 18
-    cv2.putText(
-        legend, "BEFORE candidates:", (8, y),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (20, 20, 20), 1, cv2.LINE_AA,
-    )
-    y += 18
-    for rec in before_recs:
-        line = f"{rec['label']:4s}  {rec['desc']}"
-        if rec.get("uv") is not None:
-            line += f"  uv=({rec['uv'][0]:.0f},{rec['uv'][1]:.0f})"
-        else:
-            line += "  (behind cam)"
-        cv2.putText(
-            legend, line[:95], (12, y),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (30, 30, 30), 1, cv2.LINE_AA,
-        )
-        y += 16
-    y += 8
-    cv2.putText(
-        legend, "AFTER candidates (+ sim bodies):", (8, y),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (20, 20, 20), 1, cv2.LINE_AA,
-    )
-    y += 18
-    for rec in after_recs:
-        line = f"{rec['label']:4s}  {rec['desc']}"
-        if rec.get("uv") is not None:
-            line += f"  uv=({rec['uv'][0]:.0f},{rec['uv'][1]:.0f})"
-        else:
-            line += "  (behind cam)"
-        cv2.putText(
-            legend, line[:95], (12, y),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (30, 30, 30), 1, cv2.LINE_AA,
-        )
-        y += 16
-
-    full = np.vstack([panel, legend[:legend_h, : panel.shape[1]]])
-    meta = {
-        "before": before_recs,
-        "after": after_recs,
-        "on_mask_before": _rank_eef_candidates_on_mask(before_recs),
-        "on_mask_after": _rank_eef_candidates_on_mask(after_recs),
-        "current_label": "Zp",
-        "current_on_mask_before": _uv_on_robot_mask(
-            np.asarray(uv_before, dtype=np.float64), robot_mask_before
-        ) if uv_before is not None else None,
-        "current_on_mask_after": _uv_on_robot_mask(
-            np.asarray(uv_after, dtype=np.float64), robot_mask_after
-        ) if uv_after is not None else None,
-    }
-    return full, meta
-
-
-def _save_axis_experiment_if_enabled(
-    pipeline: Any,
-    *,
-    move_phase: str,
-    move_substep_index: int,
-    pair_gap_substeps: int,
-    rgb_before: np.ndarray,
-    rgb_after: np.ndarray,
-    ee_before: np.ndarray,
-    ee_after: np.ndarray,
-    ee_quat_before: np.ndarray,
-    ee_quat_after: np.ndarray,
-    uv_before: np.ndarray,
-    uv_after: np.ndarray,
-    robot_mask_before: Optional[np.ndarray],
-    robot_mask_after: Optional[np.ndarray],
-) -> Optional[dict]:
-    try:
-        import json
-
-        exp_img, exp_meta = _build_axis_experiment_panel(
-            pipeline,
-            rgb_before,
-            rgb_after,
-            np.asarray(ee_before, dtype=np.float64).reshape(3),
-            np.asarray(ee_quat_before, dtype=np.float64).reshape(4),
-            np.asarray(ee_after, dtype=np.float64).reshape(3),
-            np.asarray(ee_quat_after, dtype=np.float64).reshape(4),
-            uv_before=uv_before,
-            uv_after=uv_after,
-            robot_mask_before=robot_mask_before,
-            robot_mask_after=robot_mask_after,
-        )
-        stem = (
-            f"action_recognition_axis_exp_{move_phase}_s{move_substep_index:04d}"
-            f"_g{pair_gap_substeps:02d}"
-        )
-        cv2.imwrite(
-            str(pipeline.output_dir / f"{stem}.png"),
-            cv2.cvtColor(exp_img, cv2.COLOR_RGB2BGR),
-        )
-        with open(pipeline.output_dir / f"{stem}.json", "w", encoding="utf-8") as f:
-            json.dump(exp_meta, f, indent=2)
-        best_b = exp_meta.get("on_mask_before") or []
-        best_a = exp_meta.get("on_mask_after") or []
-        print(
-            f"    [INFO] Q4 axis experiment saved: {stem}.png  "
-            f"on_mask before={best_b[:4]} after={best_a[:4]}"
-        )
-        return exp_meta
-    except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] Q4 axis experiment failed: {e}")
-    return None
-
-
 def _project_to_pixel(pipeline: Any, point_world: np.ndarray) -> Optional[np.ndarray]:
     """World-frame 3-D point → image pixel (u, v).  None if behind camera."""
     try:
@@ -514,14 +192,26 @@ def _project_to_pixel(pipeline: Any, point_world: np.ndarray) -> Optional[np.nda
         return None
 
 
-# Fixed slot colors for Q4 MCQ (BGR for OpenCV). Slot i → letter A/B/C/D.
-Q4_ARROW_COLORS_BGR = [
-    (34, 200, 34),
-    (240, 80, 0),
-    (0, 165, 255),
-    (210, 0, 210),
-]
+# Fixed slot colors for Q4 MCQ. Canonical RGB → BGR at draw time.
+Q4_ARROW_COLORS_RGB: Tuple[Tuple[int, int, int], ...] = (
+    (34, 200, 34),    # green
+    (255, 140, 0),    # orange
+    (0, 120, 255),    # blue
+    (210, 0, 210),    # magenta
+)
 Q4_ARROW_COLOR_NAMES = ("green", "orange", "blue", "magenta")
+
+
+def _q4_color_bgr(slot: int) -> Tuple[int, int, int]:
+    r, g, b = Q4_ARROW_COLORS_RGB[slot]
+    return (b, g, r)
+
+
+# Back-compat alias for tests / external imports.
+Q4_ARROW_COLORS_BGR = tuple(_q4_color_bgr(i) for i in range(len(Q4_ARROW_COLORS_RGB)))
+
+_ROTATION_MCQ_MIN_DEG = 8.0
+_ROTATION_ARC_SWEEP_DEG = 60.0
 
 
 def _q4_color_legend() -> str:
@@ -566,14 +256,19 @@ def _ar_translation_prompt(task_desc: str) -> str:
 def _ar_rotation_prompt(task_desc: str) -> str:
     task_line = f"Task: {task_desc}\n\n" if task_desc else ""
     colors = _q4_color_legend()
+    sweep = int(_ROTATION_ARC_SWEEP_DEG)
     return (
         f"{task_line}"
         "You are given two robot-scene images.\n"
-        "Image 1 (BEFORE): four colored arc arrows around the gripper tip "
-        f"({colors}).\n"
-        "Image 2 (AFTER): the scene after the same rotation step.\n\n"
-        "Which arc COLOR on Image 1 (BEFORE) best matches how the gripper "
-        "actually rotated from BEFORE to AFTER?\n\n"
+        "Image 1 (BEFORE): four colored options drawn at the gripper tip "
+        f"({colors}). Two are short curved arcs (about "
+        f"{sweep}°) showing clockwise or counterclockwise rotation around the "
+        "gripper approach axis on opposite sides of the tip; two are straight "
+        "arrows showing linear translation directions.\n"
+        "Image 2 (AFTER): the scene after the actual gripper motion step.\n\n"
+        "Which COLOR on Image 1 (BEFORE) best matches how the gripper actually "
+        "moved from BEFORE to AFTER? Pick the matching arc if it rotated; pick "
+        "a straight arrow only if it translated without rotating.\n\n"
         f"Reply with exactly one color: {colors}.\n"
         "Return exactly one line:\nAnswer: <color>\nExample: Answer: blue"
     )
@@ -589,9 +284,15 @@ def _save_ar_human_review(
     ok: bool,
     out_path: Any,
 ) -> None:
-    from benchmark.pipeline.questions.qa_overlay import stamp_qa
+    """Optional human-review PNG; VLM inputs are already logged as vlm_query_*.png."""
+    if not (
+        getattr(pipeline, "action_recognition_save_review", False)
+        or getattr(pipeline, "action_recognition_debug", False)
+    ):
+        return
+    from benchmark.pipeline.questions.qa_overlay import stamp_qa_below
 
-    review = stamp_qa(
+    review = stamp_qa_below(
         panel,
         "Q4 action recognition",
         gt,
@@ -618,17 +319,15 @@ def _parse_q4_color(response: str) -> Optional[str]:
 
 # ── rotation helpers ─────────────────────────────────────────────────────────
 
-_ROTATION_MCQ_MIN_DEG = 8.0
-
-
 def _rotation_delta_signed_deg(
     quat_before_wxyz: np.ndarray,
     quat_after_wxyz: np.ndarray,
-) -> Tuple[float, Optional[bool]]:
+) -> Tuple[float, Optional[bool], Optional[np.ndarray]]:
     """
-    Returns (angle_deg, gt_cw) for the rotation from before to after.
-    gt_cw=True  → clockwise in image plane (camera looks down at table).
-    Returns (0.0, None) when rotation is below _ROTATION_MCQ_MIN_DEG.
+    Returns (angle_deg, gt_cw_fallback, axis_world) for the rotation from before to after.
+    gt_cw_fallback uses world-Z heuristic and is only reliable for top-down cameras.
+    axis_world is the unit rotation axis in world frame (used for camera-frame CW/CCW).
+    Returns (0.0, None, None) when rotation is below _ROTATION_MCQ_MIN_DEG.
     """
     import transforms3d
 
@@ -644,7 +343,7 @@ def _rotation_delta_signed_deg(
     trace = float(np.clip((np.trace(R_delta) - 1.0) / 2.0, -1.0, 1.0))
     angle_deg = float(np.degrees(np.arccos(trace)))
     if angle_deg < _ROTATION_MCQ_MIN_DEG:
-        return 0.0, None
+        return 0.0, None, None
 
     # Rotation axis from skew-symmetric part of R_delta
     axis = np.array([
@@ -654,30 +353,343 @@ def _rotation_delta_signed_deg(
     ])
     axis_norm = float(np.linalg.norm(axis))
     if axis_norm < 1e-6:
-        return angle_deg, True
+        return angle_deg, True, np.array([0.0, 0.0, 1.0])
     axis /= axis_norm
 
-    # Camera looks roughly down at table → world +Z points toward camera back.
-    # By right-hand rule: axis pointing up (+Z) → CCW in image; down (-Z) → CW.
-    gt_cw = float(axis[2]) < 0.0
-    return angle_deg, gt_cw
+    # Fallback: world-Z heuristic (only correct for top-down cameras).
+    # Use _gt_cw_camera_frame to get the true value when pipeline is available.
+    gt_cw_fallback = float(axis[2]) < 0.0
+    return angle_deg, gt_cw_fallback, axis.copy()
+
+
+def _rotation_delta_matrix(
+    quat_before_wxyz: np.ndarray,
+    quat_after_wxyz: np.ndarray,
+) -> np.ndarray:
+    import transforms3d
+
+    q_b = np.asarray(quat_before_wxyz, dtype=np.float64).reshape(4)
+    q_a = np.asarray(quat_after_wxyz, dtype=np.float64).reshape(4)
+    q_b /= np.linalg.norm(q_b) + 1e-12
+    q_a /= np.linalg.norm(q_a) + 1e-12
+    return transforms3d.quaternions.quat2mat(q_a) @ transforms3d.quaternions.quat2mat(q_b).T
+
+
+def _signed_angle_about_axis(
+    R_delta: np.ndarray,
+    axis_world: np.ndarray,
+) -> float:
+    """Signed rotation angle (rad) about ``axis_world`` encoded in ``R_delta``."""
+    from scipy.spatial.transform import Rotation as ScipyR
+
+    axis = np.asarray(axis_world, dtype=np.float64).reshape(3)
+    axis = axis / (float(np.linalg.norm(axis)) + 1e-12)
+    rotvec = ScipyR.from_matrix(np.asarray(R_delta, dtype=np.float64)).as_rotvec()
+    return float(np.dot(rotvec, axis))
+
+
+def _gt_cw_on_screen_from_quats(
+    quat_before_wxyz: np.ndarray,
+    quat_after_wxyz: np.ndarray,
+    pivot_world: np.ndarray,
+    pipeline: Any,
+) -> Tuple[Optional[bool], str]:
+    """
+    Screen CW/CCW from the measured R_delta axis + signed angle + camera pose.
+
+    ``positive rotation about axis`` appears CW on screen when the axis,
+    projected into the camera frame, points into the image plane (OpenGL -Z).
+    """
+    detail = explain_rotation_gt_cw(
+        quat_before_wxyz, quat_after_wxyz, pivot_world, pipeline
+    )
+    if detail.get("skip_reason"):
+        return None, str(detail["skip_reason"])
+    return bool(detail["gt_cw"]), "camera_axis"
+
+
+def explain_rotation_gt_cw(
+    quat_before_wxyz: np.ndarray,
+    quat_after_wxyz: np.ndarray,
+    pivot_world: np.ndarray,
+    pipeline: Any,
+) -> dict:
+    """
+    Full numeric breakdown for rotation Q4 GT (R_delta axis + camera projection).
+
+    Returns keys: rot_deg, axis_world, signed_deg, axis_cam, axis_cam_z,
+    positive_is_cw, gt_cw, gt_label, world_z_heuristic_cw, skip_reason.
+    """
+    rot_deg, world_z_heur, axis_world = _rotation_delta_signed_deg(
+        quat_before_wxyz, quat_after_wxyz
+    )
+    out: dict = {
+        "rot_deg": rot_deg,
+        "axis_world": None,
+        "signed_deg": 0.0,
+        "axis_cam": None,
+        "axis_cam_z": None,
+        "positive_is_cw": None,
+        "gt_cw": None,
+        "gt_label": None,
+        "world_z_heuristic_cw": world_z_heur,
+        "skip_reason": None,
+    }
+    if axis_world is None or rot_deg < _ROTATION_MCQ_MIN_DEG:
+        out["skip_reason"] = "no_rotation"
+        return out
+
+    axis = np.asarray(axis_world, dtype=np.float64).reshape(3)
+    out["axis_world"] = [round(float(v), 4) for v in axis]
+
+    R_delta = _rotation_delta_matrix(quat_before_wxyz, quat_after_wxyz)
+    signed = _signed_angle_about_axis(R_delta, axis)
+    out["signed_deg"] = round(float(np.degrees(signed)), 2)
+
+    pivot = np.asarray(pivot_world, dtype=np.float64).reshape(3)
+    try:
+        p0_cam = pipeline._world_to_camera(pivot)  # noqa: SLF001
+        p1_cam = pipeline._world_to_camera(pivot + axis * 0.1)  # noqa: SLF001
+        axis_cam = np.asarray(p1_cam - p0_cam, dtype=np.float64).reshape(3)
+        out["axis_cam"] = [round(float(v), 4) for v in axis_cam]
+        out["axis_cam_z"] = round(float(axis_cam[2]), 4)
+    except Exception:  # noqa: BLE001
+        out["skip_reason"] = "no_camera"
+        return out
+
+    positive_is_cw = _gt_cw_camera_frame(axis, pivot, pipeline)
+    if positive_is_cw is None:
+        out["skip_reason"] = "no_camera"
+        return out
+
+    gt_cw = bool((signed > 0.0) == positive_is_cw)
+    out["positive_is_cw"] = bool(positive_is_cw)
+    out["gt_cw"] = gt_cw
+    out["gt_label"] = "CW" if gt_cw else "CCW"
+    return out
+
+
+def _gt_cw_camera_frame(
+    axis_world: np.ndarray,
+    ee_pos: np.ndarray,
+    pipeline: Any,
+) -> Optional[bool]:
+    """
+    Determine CW/CCW in the image by projecting the rotation axis to camera frame.
+
+    Camera frame uses OpenGL convention (looks along -Z_cam).  An axis whose
+    camera-frame z-component is negative points INTO the screen (away from camera),
+    which by the right-hand rule produces a CW rotation when viewed on screen
+    (y-down image convention).
+    """
+    try:
+        pos = np.asarray(ee_pos, dtype=np.float64)
+        ax = np.asarray(axis_world, dtype=np.float64)
+        p0_cam = pipeline._world_to_camera(pos)           # noqa: SLF001
+        p1_cam = pipeline._world_to_camera(pos + ax * 0.1)  # noqa: SLF001
+        axis_cam = p1_cam - p0_cam
+        # axis_cam[2] < 0 → axis points into screen → CW in image (y-down)
+        return bool(float(axis_cam[2]) < 0.0)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _parse_task_rotation_command(task_description: str) -> Optional[bool]:
+    """Return True for CW, False for CCW, None if task text has no rotation direction."""
+    td = (task_description or "").lower()
+    if re.search(r"counter[\s-]*clockwise|counter[\s-]*clock|\bccw\b", td):
+        return False
+    if re.search(r"(?<![\w-])clockwise|\bcw\b", td):
+        return True
+    return None
+
+
+def _gt_cw_from_move_phase(move_phase: str) -> Optional[bool]:
+    """Parse wrist_* / CW / CCW tags embedded in a move phase label."""
+    mp = (move_phase or "").upper()
+    if "CCW" in mp or "COUNTER" in mp:
+        return False
+    if "CW" in mp or "CLOCKWISE" in mp:
+        return True
+    return None
+
+
+def _resolve_gt_cw_from_command(pipeline: Any, move_phase: str) -> Optional[bool]:
+    """
+    Resolve screen CW/CCW from commanded wrist rotation or task text.
+
+    Priority: move_phase tag → last wrist decision → question_history → task text.
+    """
+    from_phase = _gt_cw_from_move_phase(move_phase)
+    if from_phase is not None:
+        return from_phase
+
+    decision = getattr(pipeline, "last_wrist_rotation_decision", None)
+    if decision == "CW":
+        return True
+    if decision == "CCW":
+        return False
+
+    for entry in reversed(getattr(pipeline, "question_history", [])):
+        if entry.get("question_type") != "wrist_rotation":
+            continue
+        d = str(entry.get("decision", "")).upper()
+        if d == "CW":
+            return True
+        if d == "CCW":
+            return False
+
+    return _parse_task_rotation_command(_task_description(pipeline))
+
+
+def _draw_rotation_arc_arrowhead(
+    img: np.ndarray,
+    pts: np.ndarray,
+    color_bgr: Tuple[int, int, int],
+    w: int,
+    h: int,
+) -> None:
+    """Draw a polyline arc with an arrowhead at the endpoint."""
+    clipped = pts.copy()
+    clipped[:, 0] = np.clip(clipped[:, 0], 0, w - 1)
+    clipped[:, 1] = np.clip(clipped[:, 1], 0, h - 1)
+    # Black outline first for contrast on any background, then colored arc on top
+    cv2.polylines(img, [clipped], False, (0, 0, 0), 9, cv2.LINE_AA)
+    cv2.polylines(img, [clipped], False, color_bgr, 5, cv2.LINE_AA)
+    end = clipped[-1]
+    if len(clipped) >= 3:
+        tang = clipped[-1].astype(float) - clipped[-3].astype(float)
+        tang_len = float(np.linalg.norm(tang))
+        if tang_len > 1e-3:
+            tang /= tang_len
+            ah = 16
+            for da in (np.radians(145), np.radians(215)):
+                c_da, s_da = np.cos(da), np.sin(da)
+                ax = int(np.clip(end[0] + ah * (tang[0] * c_da - tang[1] * s_da), 0, w - 1))
+                ay = int(np.clip(end[1] + ah * (tang[0] * s_da + tang[1] * c_da), 0, h - 1))
+                cv2.line(img, tuple(end), (ax, ay), (0, 0, 0), 9, cv2.LINE_AA)
+                cv2.line(img, tuple(end), (ax, ay), color_bgr, 5, cv2.LINE_AA)
+
+
+def _build_rotation_arc_pts(
+    cx: int,
+    cy: int,
+    radius: int,
+    cw: bool,
+    pipeline: Any,
+    pivot_world: Optional[np.ndarray],
+    ee_quat_wxyz: Optional[np.ndarray],
+    sweep_deg: float = _ROTATION_ARC_SWEEP_DEG,
+    n_pts: int = 48,
+) -> np.ndarray:
+    """
+    Build arc pixel points for rotation MCQ.
+
+    Arc is drawn in the plane perpendicular to the gripper approach axis,
+    centered at ``pivot_world`` (fingertip).  ``cw=True`` → clockwise in image.
+    """
+    SWEEP = np.radians(sweep_deg)
+
+    if pipeline is not None and pivot_world is not None and ee_quat_wxyz is not None:
+        try:
+            approach = _approach_axis_world(np.asarray(ee_quat_wxyz, dtype=np.float64))
+            ref = np.array([0.0, 0.0, 1.0])
+            if abs(float(np.dot(approach, ref))) > 0.99:
+                ref = np.array([1.0, 0.0, 0.0])
+            u = np.cross(approach, ref)
+            u /= float(np.linalg.norm(u)) + 1e-12
+            v = np.cross(approach, u)
+            v /= float(np.linalg.norm(v)) + 1e-12
+
+            pos = np.asarray(pivot_world, dtype=np.float64).reshape(3)
+
+            # Adaptively choose r_m so the arc spans at least `radius` pixels.
+            # Start at 0.08 m and scale until projected radius >= target or cap at 0.30 m.
+            r_m = 0.08
+            pc = _project_to_pixel(pipeline, pos)
+            pu = _project_to_pixel(pipeline, pos + r_m * u)
+            if pc is not None and pu is not None:
+                proj_r_px = float(np.linalg.norm(pu - pc))
+                if proj_r_px > 1.0:
+                    scale = radius / proj_r_px
+                    r_m = float(np.clip(r_m * scale, 0.04, 0.35))
+
+            # Re-project with chosen r_m to determine image-space handedness of u,v.
+            pc = _project_to_pixel(pipeline, pos)
+            pu = _project_to_pixel(pipeline, pos + r_m * u)
+            pv = _project_to_pixel(pipeline, pos + r_m * v)
+            if pc is not None and pu is not None and pv is not None:
+                du = pu - pc
+                dv = pv - pc
+                # cross_z > 0 → increasing t sweeps CW in image (y-down coords)
+                cross_z = float(du[0] * dv[1] - du[1] * dv[0])
+
+                # Find start angle t0 for the arc.
+                # Strategy: for CW arcs start at the leftmost point (9 o'clock),
+                # for CCW arcs start at the rightmost point (3 o'clock).
+                # This places arcs on the sides of the gripper (not the top where
+                # the robot arm blocks the view).
+                # In image-space, "leftmost" = smallest x among sampled arc points.
+                sample_t = np.linspace(0.0, 2 * np.pi, 25)[:-1]
+                side_scores = []
+                for t_try in sample_t:
+                    p3d = pos + r_m * (np.cos(t_try) * u + np.sin(t_try) * v)
+                    px = _project_to_pixel(pipeline, p3d)
+                    if px is not None:
+                        # CW: want leftmost (min x), CCW: want rightmost (max x)
+                        score = -float(px[0]) if cw else float(px[0])
+                        side_scores.append((score, float(t_try)))
+                if side_scores:
+                    best_t0 = max(side_scores, key=lambda s: s[0])[1]
+                else:
+                    best_t0 = 0.0
+
+                # sweep sign: positive t → CW in image when cross_z > 0
+                if (cross_z >= 0) == cw:
+                    angles = np.linspace(best_t0, best_t0 + SWEEP, n_pts)
+                else:
+                    angles = np.linspace(best_t0, best_t0 - SWEEP, n_pts)
+
+                pts_list = []
+                for t in angles:
+                    p3d = pos + r_m * (np.cos(t) * u + np.sin(t) * v)
+                    px = _project_to_pixel(pipeline, p3d)
+                    if px is not None:
+                        pts_list.append([int(round(float(px[0]))), int(round(float(px[1])))])
+                if len(pts_list) >= 2:
+                    return np.array(pts_list, dtype=np.int32)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2-D arc on the side of the gripper (avoids robot arm which enters from above).
+    # CW  → right side: from upper-right (315°) CW to lower-right (75°).
+    # CCW → left side:  from upper-left (225°) CCW to lower-left (105°).
+    if cw:
+        start_rad = np.radians(-45.0)                          # 315° = upper-right
+        angles_2d = np.linspace(start_rad, start_rad + SWEEP, n_pts)
+    else:
+        start_rad = np.radians(180.0 + 45.0)                  # 225° = upper-left
+        angles_2d = np.linspace(start_rad, start_rad - SWEEP, n_pts)
+    xs = cx + radius * np.cos(angles_2d)
+    ys = cy + radius * np.sin(angles_2d)
+    return np.column_stack([xs, ys]).astype(np.int32)
 
 
 def _draw_rotation_mcq(
     rgb: np.ndarray,
     center_px: np.ndarray,
     gt_cw: bool,
-    radius: int = 60,
+    radius: int = 80,
+    *,
+    pipeline: Any = None,
+    ee_pos_world: Optional[np.ndarray] = None,
+    ee_quat_wxyz: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Optional[str]]:
     """
-    Draw 4 arc-arrow options for a rotation MCQ centered at center_px.
-    Returns (annotated_rgb, gt_color_name).
-      CW  arc  — 270° clockwise circle arc
-      CCW arc  — 270° counterclockwise circle arc
-      Tilt-A   — semi-ellipse at top (forward tilt distractor)
-      Tilt-B   — semi-ellipse at bottom (backward tilt distractor)
+    Draw 4 MCQ options at center_px (gripper tip).
 
-    gt_cw=True → GT is the CW arc; gt_cw=False → GT is the CCW arc.
+    Two 60° arc options (CW on the right, CCW on the left — non-overlapping)
+    and two straight-arrow translation distractors.
     """
     img = cv2.cvtColor(rgb.copy(), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
@@ -685,68 +697,87 @@ def _draw_rotation_mcq(
     cx = int(np.clip(float(center_px[0]), margin, w - margin))
     cy = int(np.clip(float(center_px[1]), margin, h - margin))
 
-    # option defs: (kind, is_gt)
-    options_def = [
-        ("cw",     gt_cw),
-        ("ccw",    not gt_cw),
-        ("tilt_a", False),
-        ("tilt_b", False),
-    ]
+    pivot_world: Optional[np.ndarray] = None
+    if ee_pos_world is not None and ee_quat_wxyz is not None:
+        pivot_world = _gripper_tip_from_ee(
+            np.asarray(ee_pos_world, dtype=np.float64).reshape(3),
+            np.asarray(ee_quat_wxyz, dtype=np.float64).reshape(4),
+        )
+
+    arc_kw = dict(
+        sweep_deg=_ROTATION_ARC_SWEEP_DEG,
+    )
+    cw_pts = _build_rotation_arc_pts(
+        cx, cy, radius, True, pipeline, pivot_world, ee_quat_wxyz, **arc_kw,
+    )
+    ccw_pts = _build_rotation_arc_pts(
+        cx, cy, radius, False, pipeline, pivot_world, ee_quat_wxyz, **arc_kw,
+    )
+
     order = list(range(4))
     random.shuffle(order)
-
     gt_color: Optional[str] = None
+
+    def _translation_distractor_dirs() -> Tuple[np.ndarray, np.ndarray]:
+        """Two arbitrary straight-arrow directions (need not be opposite)."""
+
+        def _dir_from_angle(a: float) -> np.ndarray:
+            return np.array([np.cos(a), np.sin(a)], dtype=np.float64)
+
+        if pipeline is not None and ee_pos_world is not None and ee_quat_wxyz is not None:
+            try:
+                approach = _approach_axis_world(np.asarray(ee_quat_wxyz, dtype=np.float64))
+                ref = np.array([0.0, 0.0, 1.0])
+                if abs(float(np.dot(approach, ref))) > 0.99:
+                    ref = np.array([1.0, 0.0, 0.0])
+                u = np.cross(approach, ref)
+                u /= float(np.linalg.norm(u)) + 1e-12
+                r_m = 0.05
+                pos = np.asarray(ee_pos_world, dtype=np.float64)
+                pc = _project_to_pixel(pipeline, pos)
+                pu = _project_to_pixel(pipeline, pos + r_m * u)
+                if pc is not None and pu is not None:
+                    d = pu - pc
+                    dn = float(np.linalg.norm(d))
+                    if dn > 1e-3:
+                        base = float(np.arctan2(d[1] / dn, d[0] / dn))
+                        off_a = np.radians(random.uniform(15.0, 55.0))
+                        off_b = np.radians(random.uniform(75.0, 140.0))
+                        return _dir_from_angle(base + off_a), _dir_from_angle(base + off_b)
+            except Exception:
+                pass
+        a1 = random.uniform(0.0, 2.0 * np.pi)
+        a2 = random.uniform(0.0, 2.0 * np.pi)
+        return _dir_from_angle(a1), _dir_from_angle(a2)
+
+    trans_dir_a, trans_dir_b = _translation_distractor_dirs()
+
+    options_def = [
+        ("cw", gt_cw),
+        ("ccw", not gt_cw),
+        ("trans_a", False),
+        ("trans_b", False),
+    ]
 
     for out_i, in_i in enumerate(order):
         kind, is_gt = options_def[in_i]
-        color_bgr = Q4_ARROW_COLORS_BGR[out_i]
+        color_bgr = _q4_color_bgr(out_i)
         color_name = Q4_ARROW_COLOR_NAMES[out_i]
         if is_gt:
             gt_color = color_name
 
-        # Build arc point arrays
         if kind in ("cw", "ccw"):
-            start_rad = np.radians(-90.0)  # top of circle
-            sweep = np.radians(270.0)
-            n_pts = 64
-            angles = (
-                np.linspace(start_rad, start_rad + sweep, n_pts)
-                if kind == "cw"
-                else np.linspace(start_rad, start_rad - sweep, n_pts)
-            )
-            xs = cx + radius * np.cos(angles)
-            ys = cy + radius * np.sin(angles)  # y-down image coords
+            pts = cw_pts if kind == "cw" else ccw_pts
+            _draw_rotation_arc_arrowhead(img, pts, color_bgr, w, h)
+        else:
+            d = trans_dir_a if kind == "trans_a" else trans_dir_b
+            ex = int(np.clip(cx + d[0] * radius, 0, w - 1))
+            ey = int(np.clip(cy + d[1] * radius, 0, h - 1))
+            cv2.arrowedLine(img, (cx, cy), (ex, ey), color_bgr, 3,
+                            tipLength=0.28, line_type=cv2.LINE_AA)
 
-        elif kind == "tilt_a":
-            # Semi-ellipse across top half: left → right
-            angles = np.linspace(np.radians(180.0), np.radians(0.0), 48)
-            xs = cx + radius * np.cos(angles)
-            ys = (cy - radius // 2) + (radius // 3) * np.sin(angles)
-
-        else:  # tilt_b
-            # Semi-ellipse across bottom half: right → left
-            angles = np.linspace(np.radians(0.0), np.radians(180.0), 48)
-            xs = cx + radius * np.cos(angles)
-            ys = (cy + radius // 2) - (radius // 3) * np.sin(angles)
-
-        pts = np.column_stack([xs, ys]).astype(np.int32)
-        pts[:, 0] = np.clip(pts[:, 0], 0, w - 1)
-        pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
-        cv2.polylines(img, [pts], False, color_bgr, 2, cv2.LINE_AA)
-
-        # Arrowhead at arc endpoint
-        end = pts[-1]
-        if len(pts) >= 3:
-            tang = pts[-1].astype(float) - pts[-3].astype(float)
-            tang_len = float(np.linalg.norm(tang))
-            if tang_len > 1e-3:
-                tang /= tang_len
-                ah = 11
-                for da in (np.radians(145), np.radians(215)):
-                    c_da, s_da = np.cos(da), np.sin(da)
-                    ax = int(np.clip(end[0] + ah * (tang[0] * c_da - tang[1] * s_da), 0, w - 1))
-                    ay = int(np.clip(end[1] + ah * (tang[0] * s_da + tang[1] * c_da), 0, h - 1))
-                    cv2.line(img, tuple(end), (ax, ay), color_bgr, 2, cv2.LINE_AA)
+    cv2.circle(img, (cx, cy), 5, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+    cv2.circle(img, (cx, cy), 5, (0, 0, 0), 1, lineType=cv2.LINE_AA)
 
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB), gt_color
 
@@ -762,6 +793,14 @@ def _emit_rotation_mcq(
     rot_deg: float,
     gt_cw: bool,
     debug: bool = False,
+    *,
+    quiet: bool = False,
+    ee_pos_before: Optional[np.ndarray] = None,
+    ee_quat_before: Optional[np.ndarray] = None,
+    ee_quat_after: Optional[np.ndarray] = None,
+    uv_after: Optional[np.ndarray] = None,
+    tip_before: Optional[np.ndarray] = None,
+    axis_world: Optional[np.ndarray] = None,
 ) -> bool:
     """Draw rotation arc MCQ, query VLM, log result. Returns True if emitted."""
     _th, _tw = 300, 400
@@ -770,10 +809,65 @@ def _emit_rotation_mcq(
         - cv2.resize(rgb_after,  (_tw, _th)).astype(np.float32)
     )))
     if mean_diff < 3.0:
-        print(f"    [WARN] Q4 rotation: before/after too similar (mean_diff={mean_diff:.2f}), skipping")
+        if not quiet:
+            print(f"    [WARN] Q4 rotation: before/after too similar (mean_diff={mean_diff:.2f}), skipping")
         return False
 
-    annotated, gt_color = _draw_rotation_mcq(rgb_before, center_px, gt_cw)
+    gt_cw_source = "camera_axis"
+    pivot = (
+        np.asarray(tip_before, dtype=np.float64).reshape(3)
+        if tip_before is not None
+        else _gripper_tip_from_ee(
+            np.asarray(ee_pos_before, dtype=np.float64).reshape(3),
+            np.asarray(ee_quat_before, dtype=np.float64).reshape(4),
+        )
+        if ee_pos_before is not None and ee_quat_before is not None
+        else None
+    )
+    if (
+        ee_quat_before is not None
+        and ee_quat_after is not None
+        and pivot is not None
+        and pipeline is not None
+    ):
+        resolved, gt_cw_source = _gt_cw_on_screen_from_quats(
+            np.asarray(ee_quat_before, dtype=np.float64).reshape(4),
+            np.asarray(ee_quat_after, dtype=np.float64).reshape(4),
+            pivot,
+            pipeline,
+        )
+        if resolved is None:
+            if not quiet:
+                print(
+                    f"    [WARN] Q4 rotation: could not resolve CW/CCW "
+                    f"({gt_cw_source}), skipping",
+                    flush=True,
+                )
+            return False
+        gt_cw = resolved
+        detail = explain_rotation_gt_cw(
+            np.asarray(ee_quat_before, dtype=np.float64).reshape(4),
+            np.asarray(ee_quat_after, dtype=np.float64).reshape(4),
+            pivot,
+            pipeline,
+        )
+        print(
+            f"    [INFO] Q4 rot GT verify ({move_phase}): "
+            f"|R|={detail['rot_deg']:.1f}°  "
+            f"axis_w={detail['axis_world']}  "
+            f"signed={detail['signed_deg']:+.1f}°  "
+            f"axis_cam_z={detail['axis_cam_z']:+.3f}  "
+            f"+axis→{'CW' if detail['positive_is_cw'] else 'CCW'}  "
+            f"→ GT={detail['gt_label']} (camera_axis)",
+            flush=True,
+        )
+
+    annotated, gt_color = _draw_rotation_mcq(
+        rgb_before, center_px, gt_cw,
+        pipeline=pipeline,
+        ee_pos_world=ee_pos_before,
+        ee_quat_wxyz=ee_quat_before,
+    )
     if gt_color is None:
         return False
 
@@ -785,7 +879,8 @@ def _emit_rotation_mcq(
     try:
         raw = pipeline._query_vlm([annotated, rgb_after], prompt, use_history=False)  # noqa: SLF001
     except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] Q4 rotation VLM failed: {e}")
+        if not quiet:
+            print(f"    [WARN] Q4 rotation VLM failed: {e}")
         return False
 
     pred_color = _parse_q4_color(raw) or "?"
@@ -800,6 +895,7 @@ def _emit_rotation_mcq(
         "pair_gap_substeps": int(pair_gap_substeps),
         "rotation_deg": round(rot_deg, 2),
         "gt_cw": gt_cw,
+        "gt_cw_source": gt_cw_source,
         "ground_truth_color": gt_color,
         "pred_color": pred_color,
         "ground_truth_label": gt_color,
@@ -811,7 +907,8 @@ def _emit_rotation_mcq(
     pipeline.question_history.append(entry)
     print(
         f"    [INFO] Q4 rotation ({move_phase} step={move_substep_index}): "
-        f"rot={rot_deg:.1f}° {'CW' if gt_cw else 'CCW'}  pred={pred_color}  GT={gt_color} "
+        f"rot={rot_deg:.1f}° {'CW' if gt_cw else 'CCW'} ({gt_cw_source})  "
+        f"pred={pred_color}  GT={gt_color} "
         f"-> {'ok' if ok else 'miss'}"
     )
 
@@ -921,72 +1018,7 @@ def _build_pair(
     return np.vstack([pair, leg])
 
 
-def _save_action_recognition_debug(
-    pipeline: Any,
-    *,
-    move_phase: str,
-    move_substep_index: int,
-    pair_gap_substeps: int,
-    rgb_before: np.ndarray,
-    rgb_after: np.ndarray,
-    uv_before: np.ndarray,
-    uv_after: np.ndarray,
-    reason: str = "",
-) -> None:
-    """Write 3-panel debug PNG (before+dot | after+dot | before+arrows)."""
-    try:
-        annotated, _ = _draw_arrow_mcq(rgb_before, uv_before, uv_after)
-        dbg = _build_debug_panel(rgb_before, rgb_after, uv_before, uv_after, annotated)
-        bgr = cv2.cvtColor(dbg, cv2.COLOR_RGB2BGR)
-        if reason:
-            cv2.putText(
-                bgr, reason[:80], (8, bgr.shape[0] - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.38, (200, 200, 200), 1, cv2.LINE_AA,
-            )
-        dbg_out = (
-            pipeline.output_dir
-            / f"action_recognition_debug_{move_phase}_s{move_substep_index:04d}"
-            f"_g{pair_gap_substeps:02d}.png"
-        )
-        cv2.imwrite(str(dbg_out), bgr)
-        print(f"    [INFO] Q4 debug saved: {dbg_out.name}", flush=True)
-    except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] Q4 debug save failed: {e}", flush=True)
-
-
 # ── main entry ───────────────────────────────────────────────────────────────
-
-def _build_debug_panel(
-    rgb_before: np.ndarray,
-    rgb_after: np.ndarray,
-    uv_before: np.ndarray,
-    uv_after: np.ndarray,
-    annotated_before: np.ndarray,
-    thumb_h: int = 300,
-    thumb_w: int = 400,
-) -> np.ndarray:
-    """3-panel debug image: [before+dot | after+dot | before+arrows].
-
-    Helps visually verify gripper center projection and arrow direction.
-    """
-    def _dot(img: np.ndarray, uv: np.ndarray, color=(0, 255, 255)) -> np.ndarray:
-        out = cv2.cvtColor(img.copy(), cv2.COLOR_RGB2BGR)
-        x = int(round(float(np.clip(uv[0], 2, img.shape[1] - 3))))
-        y = int(round(float(np.clip(uv[1], 2, img.shape[0] - 3))))
-        cv2.circle(out, (x, y), 8, (255, 255, 255), -1)
-        cv2.circle(out, (x, y), 6, color, -1)
-        return cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
-
-    p1 = cv2.resize(_dot(rgb_before, uv_before), (thumb_w, thumb_h))
-    p2 = cv2.resize(_dot(rgb_after, uv_after), (thumb_w, thumb_h))
-    p3 = cv2.resize(annotated_before, (thumb_w, thumb_h))
-    panel = np.hstack([p1, p2, p3])
-    bgr = cv2.cvtColor(panel, cv2.COLOR_RGB2BGR)
-    for i, label in enumerate(["BEFORE+dot", "AFTER+dot", "BEFORE+arrows"]):
-        cv2.putText(bgr, label, (i * thumb_w + 6, 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-
 
 def run_action_recognition_question(
     pipeline: Any,
@@ -1008,8 +1040,8 @@ def run_action_recognition_question(
     robot_mask_after: Optional[np.ndarray] = None,
     ee_quat_before: Optional[np.ndarray] = None,
     ee_quat_after: Optional[np.ndarray] = None,
-    axis_experiment: bool = False,
     debug: bool = False,
+    quiet: bool = False,
 ) -> bool:
     """Returns True if a question was emitted, False if skipped."""
     """
@@ -1051,26 +1083,9 @@ def run_action_recognition_question(
     uv_after = uv_after_arr
 
     if uv_before is None or uv_after is None:
-        print("    [WARN] Q4: tip projection failed, skipping")
+        if not quiet:
+            print("    [WARN] Q4: tip projection failed, skipping")
         return False
-
-    if axis_experiment and ee_quat_before is not None and ee_quat_after is not None:
-        _save_axis_experiment_if_enabled(
-            pipeline,
-            move_phase=move_phase,
-            move_substep_index=move_substep_index,
-            pair_gap_substeps=pair_gap_substeps,
-            rgb_before=rgb_before,
-            rgb_after=rgb_after,
-            ee_before=ee_before,
-            ee_after=ee_after,
-            ee_quat_before=ee_quat_before,
-            ee_quat_after=ee_quat_after,
-            uv_before=uv_before,
-            uv_after=uv_after,
-            robot_mask_before=robot_mask_before,
-            robot_mask_after=robot_mask_after,
-        )
 
     # Skip if either frame has robot dominating the view with no visible object.
     if (
@@ -1078,10 +1093,11 @@ def run_action_recognition_question(
         and object_visible_before is not None
         and _is_robot_dominated_no_object(robot_mask_frac_before, object_visible_before)
     ):
-        print(
-            f"    [WARN] Q4: before frame robot-dominated "
-            f"(robot_frac={robot_mask_frac_before:.2f}, object_visible={object_visible_before}), skipping"
-        )
+        if not quiet:
+            print(
+                f"    [WARN] Q4: before frame robot-dominated "
+                f"(robot_frac={robot_mask_frac_before:.2f}, object_visible={object_visible_before}), skipping"
+            )
         return False
     if robot_mask_frac_after is None or object_visible_after is None:
         robot_mask_frac_after, object_visible_after, mask_after_live = _mask_visibility_stats(
@@ -1090,20 +1106,36 @@ def run_action_recognition_question(
         if robot_mask_after is None:
             robot_mask_after = mask_after_live
     if _is_robot_dominated_no_object(robot_mask_frac_after, object_visible_after):
-        print(
-            f"    [WARN] Q4: after frame robot-dominated "
-            f"(robot_frac={robot_mask_frac_after:.2f}, object_visible={object_visible_after}), skipping"
-        )
+        if not quiet:
+            print(
+                f"    [WARN] Q4: after frame robot-dominated "
+                f"(robot_frac={robot_mask_frac_after:.2f}, object_visible={object_visible_after}), skipping"
+            )
         return False
 
     # Check rotation first: if significant, emit rotation MCQ regardless of displacement.
     if ee_quat_before is not None and ee_quat_after is not None:
-        _rot_deg, _gt_cw = _rotation_delta_signed_deg(ee_quat_before, ee_quat_after)
+        _rot_deg, _gt_cw, _axis_world = _rotation_delta_signed_deg(ee_quat_before, ee_quat_after)
         if _gt_cw is not None:
+            _ee_pos_before = (
+                np.asarray(ee_before, dtype=np.float64).reshape(-1)[:3]
+                if ee_before is not None else None
+            )
             return _emit_rotation_mcq(
                 pipeline, rgb_before, rgb_after, uv_before,
                 move_phase, move_substep_index, pair_gap_substeps,
                 _rot_deg, _gt_cw, debug,
+                quiet=quiet,
+                ee_pos_before=_ee_pos_before,
+                ee_quat_before=np.asarray(ee_quat_before, dtype=np.float64).reshape(4),
+                ee_quat_after=np.asarray(ee_quat_after, dtype=np.float64).reshape(4),
+                uv_after=uv_after,
+                tip_before=(
+                    np.asarray(tip_before, dtype=np.float64).reshape(3)
+                    if tip_before is not None
+                    else None
+                ),
+                axis_world=_axis_world,
             )
 
     # No significant rotation — require enough tip displacement for a visible arrow.
@@ -1111,7 +1143,8 @@ def run_action_recognition_question(
     img_h, img_w = rgb_before.shape[:2]
     min_disp_px = max(20.0, min(img_h, img_w) * 0.06)
     if disp_px < min_disp_px:
-        print(f"    [WARN] Q4: displacement {disp_px:.1f}px < {min_disp_px:.1f}px threshold, skipping")
+        if not quiet:
+            print(f"    [WARN] Q4: displacement {disp_px:.1f}px < {min_disp_px:.1f}px threshold, skipping")
         return False
 
     # Skip when the before/after images are nearly pixel-identical (robot barely
@@ -1121,13 +1154,15 @@ def run_action_recognition_question(
     _after_thumb  = cv2.resize(rgb_after,  (_tw, _th)).astype(np.float32)
     mean_diff = float(np.mean(np.abs(_before_thumb - _after_thumb)))
     if mean_diff < 3.0:
-        print(f"    [WARN] Q4: before/after too similar (mean_diff={mean_diff:.2f}), skipping")
+        if not quiet:
+            print(f"    [WARN] Q4: before/after too similar (mean_diff={mean_diff:.2f}), skipping")
         return False
 
     # ── draw arrows on before frame, build pair image ─────────────────────────
     annotated, gt_color = _draw_arrow_mcq(rgb_before, uv_before, uv_after)
     if gt_color is None:
-        print("    [WARN] Q4: arrow drawing failed, skipping")
+        if not quiet:
+            print("    [WARN] Q4: arrow drawing failed, skipping")
         return False
 
     pair_img = _build_pair(annotated, rgb_after)
@@ -1138,7 +1173,8 @@ def run_action_recognition_question(
     try:
         raw = pipeline._query_vlm([annotated, rgb_after], prompt, use_history=False)  # noqa: SLF001
     except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] Q4 VLM failed: {e}")
+        if not quiet:
+            print(f"    [WARN] Q4 VLM failed: {e}")
         return False
 
     pred_color = _parse_q4_color(raw) or "?"
@@ -1177,17 +1213,5 @@ def run_action_recognition_question(
         / f"action_recognition_{move_phase}_s{move_substep_index:04d}_g{pair_gap_substeps:02d}.png"
     )
     _save_ar_human_review(pipeline, pair_img, prompt, gt_color, pred_color, ok=ok, out_path=out)
-
-    if debug:
-        _save_action_recognition_debug(
-            pipeline,
-            move_phase=move_phase,
-            move_substep_index=move_substep_index,
-            pair_gap_substeps=pair_gap_substeps,
-            rgb_before=rgb_before,
-            rgb_after=rgb_after,
-            uv_before=uv_before,
-            uv_after=uv_after,
-        )
 
     return True
