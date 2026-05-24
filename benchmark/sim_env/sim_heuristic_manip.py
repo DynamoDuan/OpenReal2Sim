@@ -183,6 +183,12 @@ class HeuristicManipulation(BaseSimulator):
           self.obj_goal_traj_w: np.ndarray or None, shape (B,T,4,4)
         """
         # —— 1) Load Δ_w ——
+        if not self.traj_path:
+            self.obj_rel_traj = None
+            self.obj_goal_traj_w = None
+            self.reset()
+            return
+
         rel = np.load(self.traj_path).astype(np.float32)
         self.obj_rel_traj = rel[1:, :, :]  # (T,4,4)
 
@@ -263,19 +269,16 @@ class HeuristicManipulation(BaseSimulator):
 
             if visualize:
                 self.show_goal(goal_pos, goal_quat)
-            ee_pos_b, ee_quat_b = subtract_frame_transforms(
-                root_w[:, :3], root_w[:, 3:7], goal_pos, goal_quat
-            )
-            joint_pos, success = self.move_to(ee_pos_b, ee_quat_b, gripper_open=False)
+            joint_pos, success = self.move_to(goal_pos, goal_quat, gripper_open=False)
             if self.count % self.save_interval == 0:
-                self.save_dict["actions"].append(np.concatenate([ee_pos_b.cpu().numpy(), ee_quat_b.cpu().numpy(), np.ones((B, 1))], axis=1))
+                self.save_dict["actions"].append(np.concatenate([goal_pos.cpu().numpy(), goal_quat.cpu().numpy(), np.ones((B, 1))], axis=1))
                 action_index = np.ones((B, 1)) * self.get_current_frame_count()
                 self.save_dict["action_indices"].append(action_index)
 
         is_success, rechoose_base_flag = self.is_success() #& self.goal_is_success()
         success_ids = torch.where(is_success)[0]
         print(f'[INFO] waiting for gripper final state: open is {not self.final_gripper_closed}')
-        joint_pos = self.wait(gripper_open=not self.final_gripper_closed, steps=50)
+        joint_pos = self.wait(gripper_open=not self.final_gripper_closed, steps=30)
     
         return joint_pos, success_ids, rechoose_base_flag
 
@@ -322,17 +325,14 @@ class HeuristicManipulation(BaseSimulator):
 
                 if visualize:
                     self.show_goal(goal_pos, goal_quat)
-                ee_pos_b, ee_quat_b = subtract_frame_transforms(
-                    root_w[:, :3], root_w[:, 3:7], goal_pos, goal_quat
-                )
-                joint_pos, success = self.move_to(ee_pos_b, ee_quat_b, gripper_open=False)
+                joint_pos, success = self.move_to(goal_pos, goal_quat, gripper_open=False)
                 print('[INFO] goal pose', obj_goal_all[:, t], 'current obj pose', self.object_prim.data.root_state_w[:, :3])
                 print('[INFO]current ee obj trans diff', self.object_prim.data.root_state_w[:, :3] - self.robot.data.root_state_w[:, :3])
-                self.save_dict["actions"].append(np.concatenate([ee_pos_b.cpu().numpy(), ee_quat_b.cpu().numpy(), np.ones((B, 1))], axis=1))
+                self.save_dict["actions"].append(np.concatenate([goal_pos.cpu().numpy(), goal_quat.cpu().numpy(), np.ones((B, 1))], axis=1))
                 action_index = np.ones((B, 1)) * self.get_current_frame_count()
                 self.save_dict["action_indices"].append(action_index)
             
-            is_success = self.holding_is_success(position_threshold = 0.10)
+            is_success = self.holding_is_success()
             print('[INFO] last obj goal', obj_goal_all[:, -1])
             print('[INFO] last obj pos', self.object_prim.data.root_state_w[:, :3])
             joint_pos = self.wait(gripper_open=not self.final_gripper_closed, steps=30)
@@ -391,12 +391,12 @@ class HeuristicManipulation(BaseSimulator):
         self.wait(gripper_open=True, steps=4)
 
         # pre-grasp
-        jp, success = self.move_to(info["pre_p_b"], info["pre_q_b"], gripper_open=True)
+        jp, success = self.move_to(info["pre_p_w"], info["q_w"], gripper_open=True)
         if torch.any(success==False): return np.zeros(B, bool), np.zeros(B, np.float32)
         jp = self.wait(gripper_open=True, steps=3)
 
         # grasp
-        jp, success = self.move_to(info["p_b"], info["q_b"], gripper_open=True)
+        jp, success = self.move_to(info["p_w"], info["q_w"], gripper_open=True)
         if torch.any(success==False): return np.zeros(B, bool), np.zeros(B, np.float32)
         jp = self.wait(gripper_open=True, steps=2)
 
@@ -412,16 +412,10 @@ class HeuristicManipulation(BaseSimulator):
         
         print(f"[INFO] Pre-lift - Object XYZ: mean={obj0.mean(dim=0)}, EE XYZ: mean={ee_p0.mean(dim=0)}")
 
-        # lift: keep orientation, add height
+        # lift: keep orientation, add height (target_p is already world frame)
         target_p = ee_p0.clone()
         target_p[:, 2] += lift_height
-
-        root = self.robot.data.root_state_w[:, 0:7]
-        p_lift_b, q_lift_b = subtract_frame_transforms(
-            root[:, 0:3], root[:, 3:7],
-            target_p, ee_q0
-        )
-        jp, success = self.move_to(p_lift_b, q_lift_b, gripper_open=False)
+        jp, success = self.move_to(target_p, ee_q0, gripper_open=False)
         if torch.any(success==False): return np.zeros(B, bool), np.zeros(B, np.float32)
         jp = self.wait(gripper_open=False, steps=8)
 
@@ -534,16 +528,11 @@ class HeuristicManipulation(BaseSimulator):
         ee_w = self.robot.data.body_state_w[:, self.robot_entity_cfg.body_ids[0], 0:7]
         target_p = ee_w[:, :3].clone()
         target_p[:, 2] += height
-
-        root = self.robot.data.root_state_w[:, 0:7]
-        p_lift_b, q_lift_b = subtract_frame_transforms(
-            root[:, 0:3], root[:, 3:7],
-            target_p, ee_w[:, 3:7]
-        ) # [B,3], [B,4]  
-        jp, success = self.move_to(p_lift_b, q_lift_b, gripper_open=gripper_open)
-        jp = self.wait(gripper_open=gripper_open, steps=50)
+        # target_p is already world frame; move_to expects world frame
+        jp, success = self.move_to(target_p, ee_w[:, 3:7], gripper_open=gripper_open)
+        jp = self.wait(gripper_open=gripper_open, steps=15)
         return jp
- 
+
     def goal_is_success(self, position_threshold: float = 0.10) -> torch.Tensor:
         """
         Verify if the manipulation task succeeded by checking:
@@ -556,13 +545,15 @@ class HeuristicManipulation(BaseSimulator):
         obj_success = torch.norm(current_obj_pose - final_goal_pose, dim=1) <= position_threshold
         return obj_success
     
-    def holding_is_success(self, position_threshold: float = 0.20) -> torch.Tensor:
-        ee_w  = self.robot.data.body_state_w[:, self.robot_entity_cfg.body_ids[0], 0:7]
-        obj_w = self.object_prim.data.root_com_pos_w[:, 0:3]
-        dist = torch.norm(obj_w[:, :3] - ee_w[:, :3], dim=1) # [B]
-        print(f"[INFO] holding dist: {dist.mean().item():.3f} m")
-      
-        return (dist < position_threshold).to(torch.bool)
+    def holding_is_success(self, force_threshold: float = 0.1) -> torch.Tensor:
+        """Env 0 only: both fingertips report contact force above ``force_threshold`` (N)."""
+        left = self.scene["contact_left"].data.net_forces_w[0]   # [N, 3]
+        right = self.scene["contact_right"].data.net_forces_w[0]
+        f_left = torch.norm(left, dim=-1).max()
+        f_right = torch.norm(right, dim=-1).max()
+        print(f"[INFO] finger forces L={f_left.item():.3f}N R={f_right.item():.3f}N (env 0)")
+        holding = (f_left > force_threshold) & (f_right > force_threshold)
+        return holding.view(1)
     
     def is_success(self, position_threshold: float = 0.10, gripper_threshold: float = 0.10, holding_threshold: float = 0.02) -> torch.Tensor:
         """
@@ -863,11 +854,11 @@ class HeuristicManipulation(BaseSimulator):
         for t in range(n_steps):
             print(f"[INFO] replay step {t}/{n_steps}")
             act = actions[t:t+1]
-            p_b = torch.as_tensor(act[:, 0:3], dtype=torch.float32, device=self.sim.device)
-            q_b = torch.as_tensor(act[:, 3:7], dtype=torch.float32, device=self.sim.device)
+            p_w = torch.as_tensor(act[:, 0:3], dtype=torch.float32, device=self.sim.device)
+            q_w = torch.as_tensor(act[:, 3:7], dtype=torch.float32, device=self.sim.device)
             g_b = act[:, 7] < 0.5
             print(f"[INFO] replay step {t}: gripper_open={bool(g_b[0])}")
-            jp, success = self.move_to(p_b, q_b, gripper_open=g_b)
+            jp, success = self.move_to(p_w, q_w, gripper_open=g_b)
             if torch.any(success==False):
                 print(f"[ERR] replay step {t} failed.")
                 if video_writer is not None:
@@ -990,24 +981,24 @@ class HeuristicManipulation(BaseSimulator):
                 self.save_dict["pregrasp_pose_cam"] = torch.cat([pre_cam, pre_qcm], dim=1).cpu().numpy()
 
                 jp = self.robot.data.joint_pos[:, self.robot_entity_cfg.joint_ids]
-                self.wait(gripper_open=True, steps=50)
+                self.wait(gripper_open=True, steps=30)
 
                 # pre → grasp
-                jp, success = self.move_to(info_all["pre_p_b"], info_all["pre_q_b"], gripper_open=True)
+                jp, success = self.move_to(info_all["pre_p_w"], info_all["q_w"], gripper_open=True)
                 if torch.any(success==False): return []
-                self.save_dict["actions"].append(np.concatenate([info_all["pre_p_b"].cpu().numpy(), info_all["pre_q_b"].cpu().numpy(), np.zeros((B, 1))], axis=1))
+                self.save_dict["actions"].append(np.concatenate([info_all["pre_p_w"], info_all["q_w"], np.zeros((B, 1))], axis=1))
                 action_index = np.ones((B, 1)) * self.get_current_frame_count()
                 self.save_dict["action_indices"].append(action_index)
-                jp = self.wait(gripper_open=True, steps=50)
+                jp = self.wait(gripper_open=True, steps=30)
 
-                jp, success = self.move_to(info_all["p_b"], info_all["q_b"], gripper_open=True)
+                jp, success = self.move_to(info_all["p_w"], info_all["q_w"], gripper_open=True)
                 if torch.any(success==False): return []
-                self.save_dict["actions"].append(np.concatenate([info_all["p_b"].cpu().numpy(), info_all["q_b"].cpu().numpy(), np.zeros((B, 1))], axis=1))
+                self.save_dict["actions"].append(np.concatenate([info_all["p_w"], info_all["q_w"], np.zeros((B, 1))], axis=1))
                 action_index = np.ones((B, 1)) * self.get_current_frame_count()
                 self.save_dict["action_indices"].append(action_index)
-                # close gripper
-                jp = self.wait(gripper_open=False, steps=50)
-                self.save_dict["actions"].append(np.concatenate([info_all["p_b"].cpu().numpy(), info_all["q_b"].cpu().numpy(), np.ones((B, 1))], axis=1))
+                # close gripper (slightly longer so finger contact force has time to build)
+                jp = self.wait(gripper_open=False, steps=40)
+                self.save_dict["actions"].append(np.concatenate([info_all["p_w"], info_all["q_w"], np.ones((B, 1))], axis=1))
                 action_index = np.ones((B, 1)) * self.get_current_frame_count()
                 self.save_dict["action_indices"].append(action_index)
                 # object goal following
@@ -1254,6 +1245,7 @@ def sim_heuristic_manip(key: str, args_cli: argparse.Namespace, config_path: Opt
     print(f"[INFO] Using config for key '{key}': num_envs={num_envs}, num_trials={num_trials}, grasp_num={grasp_num}, robot={robot}")
     
     sim_cfgs = load_sim_parameters(BASE_DIR, key)
+    sim_cfgs["scene_cfg"] = sim_cfgs.get("scene", sim_cfgs.get("scene_cfg", {}))
     env, _ = make_env(
         cfgs=sim_cfgs, num_envs=num_envs,
         device=args_cli.device,

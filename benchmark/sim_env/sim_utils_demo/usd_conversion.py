@@ -69,6 +69,50 @@ def glb_to_usd(filename: str) -> str:
     assert filename.endswith(".glb")
     return filename.replace(".glb", ".usd")
 
+def _abs_to_relative_texture_path(path_str: str) -> str | None:
+    """If path contains 'textures/', return './textures/<name>' form."""
+    from pathlib import PurePosixPath
+    try:
+        parts = PurePosixPath(path_str).parts
+        tex_idx = list(parts).index("textures")
+        return "./" + "/".join(parts[tex_idx:])
+    except (ValueError, IndexError):
+        return None
+
+def make_usd_texture_paths_relative(usd_path: str) -> None:
+    """Post-process a converted USD to rewrite absolute texture paths as relative ones."""
+    from pxr import Sdf
+    stage = Usd.Stage.Open(usd_path)
+    if not stage:
+        return
+    changed = False
+    for prim in stage.Traverse():
+        for attr in prim.GetAttributes():
+            tn = attr.GetTypeName()
+            if tn == "asset":
+                val = attr.Get()
+                if val and val.path and "textures" in val.path:
+                    rel = _abs_to_relative_texture_path(val.path)
+                    if rel and rel != val.path:
+                        attr.Set(Sdf.AssetPath(rel))
+                        changed = True
+            elif tn == "asset[]":
+                vals = attr.Get() or []
+                new_vals = list(vals)
+                item_changed = False
+                for i, val in enumerate(vals):
+                    if val and val.path and "textures" in val.path:
+                        rel = _abs_to_relative_texture_path(val.path)
+                        if rel and rel != val.path:
+                            new_vals[i] = Sdf.AssetPath(rel)
+                            item_changed = True
+                if item_changed:
+                    attr.Set(new_vals)
+                    changed = True
+    if changed:
+        stage.GetRootLayer().Save()
+        log.info(f"Fixed texture paths to relative in {usd_path}")
+
 def convert_glb_to_obj(glb_path):
     """
     Convert a GLB file to an OBJ file with texture.
@@ -164,6 +208,7 @@ def convert_obj_to_usd(obj_path, usd_path):
 
     log.info(f"Conversion configuration: {mesh_converter_cfg}")
     MeshConverter(mesh_converter_cfg)
+    make_usd_texture_paths_relative(usd_path)
 
 def ensure_rigidbody_and_set_kinematic(usd_path: str, disable_gravity: bool = True):
     stage = Usd.Stage.Open(usd_path)

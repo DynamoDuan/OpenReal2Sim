@@ -1,0 +1,24 @@
+# Example benchmark config — pass with: python run_benchmark.py --config configs/example.yaml
+# CLI flags override any value set here.
+
+key: video_00210
+vlm_url: http://localhost:5000
+place_direction: right
+placement_mode: ee_com_xy_ground
+output_tag: ""
+
+# Optional question families (Q4, Q5 — others always run)
+forward_dynamics: false
+action_recognition: false
+action_recognition_frequency: 1   # fire Q4 every N settle nodes
+
+# Placement mode
+closed_loop_placement: false
+closed_loop_max_steps: 8
+closed_loop_grid_n: 10
+closed_loop_connectivity: 4
+floating_at_settle: false
+
+# PDDL verdict margins
+pddl_margin_initial: 0.05
+pddl_margin_table: 0.03

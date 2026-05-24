@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import random
@@ -245,7 +246,7 @@ class BaseSimulator:
         self.diff_ik_controller = DifferentialIKController(
             self.diff_ik_cfg, num_envs=self.num_envs, device=sim.device
         )
-        # Second controller for nested Cartesian motions (e.g. Q9) so ``reset``/``compute`` on the
+        # Second controller for nested Cartesian motions (e.g. Q5) so ``reset``/``compute`` on the
         # overlay path never clobbers in-flight state of the primary ``diff_ik_controller``.
         self.diff_ik_controller_overlay = DifferentialIKController(
             self.diff_ik_cfg, num_envs=self.num_envs, device=sim.device
@@ -276,6 +277,11 @@ class BaseSimulator:
         # demo count and data saving
         self.count = 0  # Physical step counter
         self.task_step_count = 0  # Task step counter (count // decimation)
+        # When True, ``step()`` skips ``camera.update`` (RTX render is the dominant
+        # per-step cost). Used to suppress render during long settle / wait / IK
+        # blocks where intermediate RGB is not consumed. Toggle via ``render_off()``
+        # context manager.
+        self._skip_camera_update = False
         self.demo_id = 0
         self.save_dict = {
             "rgb": [], "depth": [], "segmask": [], "robot_mask": [], "object_mask": [],
@@ -330,7 +336,7 @@ class BaseSimulator:
         self._post_apply_move_step_idx: int = 0
 
         # Optional: invoked after each IK ``apply_actions`` inside ``move_to_ik`` / ``move_to_ik_overlay``
-        # so work like Q9 can run **mid-trajectory** without touching the primary IK controller state.
+        # so work like Q5 can run **mid-trajectory** without touching the primary IK controller state.
         self._mid_move_to_ik_hook: Optional[
             Callable[["BaseSimulator", int, torch.Tensor, torch.Tensor, bool], None]
         ] = None
@@ -473,7 +479,12 @@ class BaseSimulator:
         pos_b, quat_b = self._ensure_batch_pose(position, quaternion)
         pos_b = pos_b[0:1]
         quat_b = quat_b[0:1]
-        
+        # CuRobo expects robot base frame; convert from world frame.
+        root_pose_w = self.robot.data.root_state_w[0:1, 0:7]
+        pos_b, quat_b = subtract_frame_transforms(
+            root_pose_w[:, 0:3], root_pose_w[:, 3:7], pos_b, quat_b
+        )
+
         for retry in range(max_retries):
             try:
                 start_state = JointState.from_position(joint_pos0)
@@ -576,7 +587,12 @@ class BaseSimulator:
         ].contiguous()
         
         pos_b, quat_b = self._ensure_batch_pose(position, quaternion)
-        
+        # CuRobo expects robot base frame; convert from world frame.
+        root_pose_w = self.robot.data.root_state_w[:, 0:7]
+        pos_b, quat_b = subtract_frame_transforms(
+            root_pose_w[:, 0:3], root_pose_w[:, 3:7], pos_b, quat_b
+        )
+
         for retry in range(max_retries):
             try:
                 # Attempt planning
@@ -783,8 +799,9 @@ class BaseSimulator:
                 except Exception as _mh_e:
                     print(f"[WARN] _mid_move_to_ik_hook step={i}: {_mh_e}")
 
-            obs = self.get_observation(gripper_open=gripper_open)
-            self.record_data(obs)
+            if not self._skip_camera_update:
+                obs = self.get_observation(gripper_open=gripper_open)
+                self.record_data(obs)
 
             last = joint_pos_des
         
@@ -842,15 +859,43 @@ class BaseSimulator:
     @timed("BaseSimulator.step")
     def step(self):
         self.scene.write_data_to_sim()
-        self.sim.step()
+        # ``sim.step(render=True)`` (the default) triggers Hydra to render even
+        # if no camera consumes the result. That render is the dominant per-step
+        # cost (~50-100ms with 5 envs + RTX). When the caller has set
+        # ``_skip_camera_update`` (via ``render_off()``), skip the render too —
+        # ``camera.update`` becomes a no-op anyway so we'd just be rendering
+        # a frame nobody reads.
+        self.sim.step(render=not self._skip_camera_update)
         # Camera update should use task_dt (decimation * sim_dt) since camera
         # is typically updated at task step frequency, not physics substep frequency
         # This matches the render_interval setting
         if self.count % self.decimation == 0:
-            self.camera.update(dt=self.task_dt)
+            if not self._skip_camera_update:
+                self.camera.update(dt=self.task_dt)
             self.task_step_count += 1  # Increment task step counter
         self.count += 1  # Increment physical step counter
         self.scene.update(self.sim_dt)
+
+    @contextlib.contextmanager
+    def render_off(self):
+        """Suppress RTX camera renders inside this block.
+
+        Useful around long settle / wait / IK sequences where intermediate RGB
+        is not consumed. Callers that need fresh RGB immediately after the
+        block should call ``self.camera.update(dt=self.task_dt)`` once (or any
+        sim step) before reading camera data.
+        """
+        # Diagnostic escape hatch: BENCH_FORCE_RENDER=1 keeps RTX render on
+        # inside render_off blocks so a full video can be captured.
+        if os.environ.get("BENCH_FORCE_RENDER") == "1":
+            yield
+            return
+        prev = self._skip_camera_update
+        self._skip_camera_update = True
+        try:
+            yield
+        finally:
+            self._skip_camera_update = prev
 
     # ---------- Apply actions to robot joints ----------
     @timed("BaseSimulator.apply_actions")
@@ -936,12 +981,49 @@ class BaseSimulator:
         gripper_open: bool = True,
         record: bool = True,
     ) -> torch.Tensor:
+        """
+        Cartesian move via motion planning (optional) or differential IK.
+
+        Args:
+            position: [B,3] or [3] — desired EE position in **Isaac sim world** frame.
+            quaternion: [B,4] or [4] wxyz — desired EE orientation in **world** frame.
+
+        Note:
+            CuRobo ``MotionGen`` in this project is configured so Cartesian goals match
+            ``Pose`` in **sim world** (same convention as ``get_ee_pose``). Differential
+            IK internally converts world targets to the robot base frame.
+        """
+        position, quaternion = self._ensure_batch_pose(position, quaternion)
         if self.enable_motion_planning:
-            return self.move_to_motion_planning(
+            out = self.move_to_motion_planning(
                 position, quaternion, gripper_open=gripper_open
             )
+            if isinstance(out, tuple) and len(out) == 2:
+                _jp, _ok = out
+                # Only fall back to diff IK when *every* env failed CuRobo.
+                # motion_planning_batch already hands each failed env a hold-here
+                # trajectory, so partial failures (common in closed-loop placement
+                # where envs 1-4 explore candidate goals) should not discard
+                # env 0's successful plan.
+                if isinstance(_ok, torch.Tensor) and bool(torch.all(_ok == False)):
+                    print(
+                        "[WARN] Motion planning unsuccessful for all envs; "
+                        "falling back to differential IK (capped)."
+                    )
+                    # Capped at 150 steps: CuRobo plan failures here are usually
+                    # intermittent (same goal succeeds on a re-plan), so a short
+                    # diff-IK nudge recovers the common case without the ~90s
+                    # worst case of an unbounded 1000-step solve.
+                    return self.move_to_ik(
+                        position,
+                        quaternion,
+                        steps=150,
+                        gripper_open=gripper_open,
+                        record=record,
+                    )
+            return out
         return self.move_to_ik(
-            position, quaternion, gripper_open=gripper_open,
+            position, quaternion, gripper_open=gripper_open, record=record
         )
 
     @timed("BaseSimulator.move_to_ik_overlay")
@@ -952,11 +1034,14 @@ class BaseSimulator:
         steps: int = 50,
         gripper_open: bool = True,
         record: bool = True,
+        *,
+        pos_tolerance_m: float | None = None,
+        ori_tolerance_rad: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Same contract as ``move_to_ik`` but drives ``diff_ik_controller_overlay``.
 
-        Use this for **nested** Cartesian moves (e.g. Q9) so an outer ``move_to_ik`` can keep
+        Use this for **nested** Cartesian moves (e.g. Q5) so an outer ``move_to_ik`` can keep
         using ``diff_ik_controller`` without ``reset``/``compute`` clobbering its internal state.
         """
         return self._move_to_ik_impl(
@@ -966,6 +1051,8 @@ class BaseSimulator:
             steps=steps,
             gripper_open=gripper_open,
             record=record,
+            pos_tolerance_m=pos_tolerance_m,
+            ori_tolerance_rad=ori_tolerance_rad,
         )
 
     @timed("BaseSimulator.move_to_ik")
@@ -976,6 +1063,9 @@ class BaseSimulator:
         steps: int = 50,
         gripper_open: bool = True,
         record: bool = True,
+        *,
+        pos_tolerance_m: float | None = None,
+        ori_tolerance_rad: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Cartesian space control: Move the end effector to the desired position and orientation using inverse kinematics.
@@ -994,6 +1084,8 @@ class BaseSimulator:
             steps=steps,
             gripper_open=gripper_open,
             record=record,
+            pos_tolerance_m=pos_tolerance_m,
+            ori_tolerance_rad=ori_tolerance_rad,
         )
 
     def _move_to_ik_impl(
@@ -1005,26 +1097,40 @@ class BaseSimulator:
         steps: int = 50,
         gripper_open: bool = True,
         record: bool = True,
+        pos_tolerance_m: float | None = None,
+        ori_tolerance_rad: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """World-frame Cartesian goal → differential IK in robot base frame."""
         position, quaternion = self._ensure_batch_pose(position, quaternion)
-        ee_goals = torch.cat([position, quaternion], dim=1).to(self.sim.device).float()
         ik_controller.reset()
-        ik_controller.set_command(ee_goals)
 
-        pos_tol = 3e-3
-        ori_tol = 3.0 * np.pi / 180.0
+        pos_tol = float(pos_tolerance_m) if pos_tolerance_m is not None else 3e-3
+        ori_tol = (
+            float(ori_tolerance_rad)
+            if ori_tolerance_rad is not None
+            else 3.0 * np.pi / 180.0
+        )
         max_steps = int(steps) if steps is not None and steps > 0 else 10_000
 
         joint_pos_des: Optional[torch.Tensor] = None
         done = torch.zeros(self.scene.num_envs, dtype=torch.bool, device=self.sim.device)
         for step_idx in range(max_steps):
+            root_pose_w = self.robot.data.root_state_w[:, 0:7]
+            pos_cmd_b, quat_cmd_b = subtract_frame_transforms(
+                root_pose_w[:, 0:3],
+                root_pose_w[:, 3:7],
+                position,
+                quaternion,
+            )
+            ee_goals = torch.cat([pos_cmd_b, quat_cmd_b], dim=1).to(self.sim.device).float()
+            if step_idx == 0:
+                ik_controller.set_command(ee_goals)
             jacobian = self.robot.root_physx_view.get_jacobians()[
                 :, self.ee_jacobi_idx, :, self.robot_entity_cfg.joint_ids
             ]
             ee_pose_w = self.robot.data.body_state_w[
                 :, self.robot_entity_cfg.body_ids[0], 0:7
             ]
-            root_pose_w = self.robot.data.root_state_w[:, 0:7]
             joint_pos = self.robot.data.joint_pos[:, self.robot_entity_cfg.joint_ids]
 
             ee_pos_b, ee_quat_b = subtract_frame_transforms(
@@ -1047,11 +1153,8 @@ class BaseSimulator:
             obs = self.get_observation(gripper_open=gripper_open)
             self.record_data(obs)
 
-            des_pos_b, des_quat_b = subtract_frame_transforms(
-                root_pose_w[:, 0:3], root_pose_w[:, 3:7], position, quaternion
-            )
-            pos_err = torch.norm(des_pos_b - ee_pos_b, dim=1)
-            dot = torch.sum(des_quat_b * ee_quat_b, dim=1).abs().clamp(-1.0, 1.0)
+            pos_err = torch.norm(pos_cmd_b - ee_pos_b, dim=1)
+            dot = torch.sum(quat_cmd_b * ee_quat_b, dim=1).abs().clamp(-1.0, 1.0)
             ori_err = 2.0 * torch.acos(dot)
             done = (pos_err <= pos_tol) & (ori_err <= ori_tol)
             if bool(torch.all(done)):
@@ -1059,6 +1162,14 @@ class BaseSimulator:
 
         success = done.clone()
         assert joint_pos_des is not None
+        if max_steps > 0 and not bool(torch.all(success)):
+            print(
+                "[WARN] IK stopped before convergence: "
+                f"pos_err_max={float(torch.max(pos_err).item()):.4f}m "
+                f"(tol={pos_tol:.4f}), "
+                f"ori_err_max_deg={float(torch.rad2deg(torch.max(ori_err)).item()):.2f} "
+                f"(tol_deg={float(np.rad2deg(ori_tol)):.2f}), steps={step_idx + 1}/{max_steps}"
+            )
         return joint_pos_des, success
 
     # ---------- Robot Waiting ----------
@@ -1067,11 +1178,15 @@ class BaseSimulator:
         joint_pos_des = self.robot.data.joint_pos[
             :, self.robot_entity_cfg.joint_ids
         ].clone()
+        # When render is suppressed, get_observation reads stale RGB and
+        # record_data appends a duplicate frame — both wasted work (GPU→CPU
+        # syncs dominate get_observation). Skip them.
+        skip_obs = self._skip_camera_update
         for _ in range(steps):
             self.apply_actions(joint_pos_des, gripper_open=gripper_open)
-           
-            obs = self.get_observation(gripper_open=gripper_open)
-            self.record_data(obs)
+            if not skip_obs:
+                obs = self.get_observation(gripper_open=gripper_open)
+                self.record_data(obs)
         return joint_pos_des
 
     # ---------- Reset Envs ----------
@@ -1093,23 +1208,7 @@ class BaseSimulator:
             )  # (M,)
         M = int(env_ids_t.shape[0])
 
-        # --- object pose/vel: set object at env origins with identity quat ---
         env_origins = self.scene.env_origins.to(device)[env_ids_t]  # (M,3)
-        object_pose = torch.zeros((M, 7), device=device, dtype=torch.float32)
-        object_pose[:, :3] = env_origins
-        object_pose[:, 3] = 1.0  # wxyz = [1,0,0,0]
-        self.object_prim.write_root_pose_to_sim(object_pose, env_ids=env_ids_t)
-        self.object_prim.write_root_velocity_to_sim(
-            torch.zeros((M, 6), device=device, dtype=torch.float32), env_ids=env_ids_t
-        )
-        self.object_prim.write_data_to_sim()
-        for prim in self.other_object_prims:
-            prim.write_root_pose_to_sim(object_pose, env_ids=env_ids_t)
-            prim.write_root_velocity_to_sim(
-                torch.zeros((M, 6), device=device, dtype=torch.float32),
-                env_ids=env_ids_t,
-            )
-            prim.write_data_to_sim()
 
         # --- robot base pose/vel ---
         # robot_pose is (B,7) in *local* base frame; add env origin offset per env

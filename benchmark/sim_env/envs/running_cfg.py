@@ -32,7 +32,7 @@ class RandomizerConfig:
 class SimulationConfig:
     """Configuration for the simulation."""
 
-    save_interval: int = 1 ### Please set this strictly to 1. 
+    save_interval: int = 10
     decimation: int = 3  ## This is actually used for changing control frequency.
     physics_freq: int = 100
    

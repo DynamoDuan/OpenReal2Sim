@@ -21,6 +21,7 @@ from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.sim.schemas import schemas_cfg
 import isaaclab.sim as sim_utils
 from isaaclab.sensors.camera import CameraCfg, TiledCameraCfg
+from isaaclab.sensors import ContactSensorCfg
 from isaaclab_assets import FRANKA_PANDA_HIGH_PD_CFG
 
 # Manager-based API (terms/configs)
@@ -163,6 +164,8 @@ def create_robot():
     robot = FRANKA_PANDA_HIGH_PD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
     robot.init_state.pos = tuple(_SCENE_CTX.robot_pos)
     robot.init_state.rot = tuple(_SCENE_CTX.robot_rot)
+    # Required so ContactSensorCfg attached to finger links reports net forces.
+    robot.spawn.activate_contact_sensors = True
     return robot
 
 
@@ -249,6 +252,18 @@ def build_tabletop_scene_cfg(has_collision: bool = True):
     base_attrs["camera"] = CameraCfg(prim_path="{ENV_REGEX_NS}/Camera")
     base_attrs["robot"] = FRANKA_PANDA_HIGH_PD_CFG.replace(
         prim_path="{ENV_REGEX_NS}/Robot"
+    )
+
+    # Per-finger contact sensors for the holding-success check.
+    base_attrs["contact_left"] = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/panda_leftfinger",
+        update_period=0.0,
+        history_length=0,
+    )
+    base_attrs["contact_right"] = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/panda_rightfinger",
+        update_period=0.0,
+        history_length=0,
     )
 
     # Instantiate objects
@@ -543,7 +558,7 @@ def make_env(
     env_cfg.sim.render_interval = decimation
     env_cfg.decimation = decimation
     # Multi-env + per-env RTX cameras: lazy_sensor_update skips forced sensor refreshes and
-    # clone tiles can stick on grid/empty buffers until a lucky .data touch; match Launcher 2 Q9 B=4.
+    # clone tiles can stick on grid/empty buffers until a lucky .data touch; match Launcher 2 Q5 B=4.
     if int(num_envs) > 1:
         env_cfg.scene.lazy_sensor_update = False
         # replicate_physics=True shares instanced USD across clones; RTX/Replicator often yields

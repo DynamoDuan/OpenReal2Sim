@@ -83,7 +83,7 @@ def validate_q9_composite_vs_run_refs(
     min_pearson_when_lap_low: float = 0.42,
 ) -> Dict[str, Any]:
     """
-    Return diagnostics; print a single **[Q9 validate]** line when panels disagree with refs.
+    Return diagnostics; print a single **[Q5 validate]** line when panels disagree with refs.
 
     Grid-only RTX bugs drive **Laplacian** corr ~0.01 while **Pearson** on RGB stays ~0.35.
     If Pearson is high (same wood backdrop / layout) but Lap is low, treat as OK — checkpoint
@@ -158,16 +158,16 @@ def validate_q9_composite_vs_run_refs(
 def print_q9_validation_report(diag: Dict[str, Any]) -> None:
     if not diag.get("refs_checked"):
         print(
-            "    [Q9 validate] SKIP — no rgb_after_grasp / q4_round*.png under output_dir",
+            "    [Q5 validate] SKIP — no rgb_after_grasp / q4_round*.png under output_dir",
             flush=True,
         )
         return
     print(
-        f"    [Q9 validate] best={diag.get('best_ref')!r} "
+        f"    [Q5 validate] best={diag.get('best_ref')!r} "
         f"mean_Lap_corr={diag.get('mean_lap_corr')} mean_pearson={diag.get('mean_pearson_corr')}",
         flush=True,
     )
     if diag.get("warn"):
-        print(f"    [Q9 validate] WARN — {diag.get('warn_reason')}", flush=True)
+        print(f"    [Q5 validate] WARN — {diag.get('warn_reason')}", flush=True)
     elif diag.get("warn_reason"):
-        print(f"    [Q9 validate] NOTE — {diag.get('warn_reason')}", flush=True)
+        print(f"    [Q5 validate] NOTE — {diag.get('warn_reason')}", flush=True)

@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 # --- grasp_question ---
-from benchmark.grasp_question import (
+from benchmark.pipeline.questions.grasp import (
     _quat_wxyz_to_rotmat,
     ground_truth_from_task,
     object_name_from_task_config,
@@ -37,9 +37,9 @@ def test_object_name_from_task_config_fallback():
 
 
 # --- point_labeling_question ---
-from benchmark.point_labeling_question import (
+from benchmark.pipeline.questions.point_labeling import (
     farthest_point_sample,
-    parse_q5_multi_labels,
+    parse_point_labels,
 )
 
 def test_farthest_point_sample_fewer_than_k():
@@ -55,16 +55,16 @@ def test_farthest_point_sample_exact_k():
     assert len(out) == 5
 
 def test_parse_point_labels_basic():
-    labels = parse_q5_multi_labels("A, C", ["A", "B", "C", "D"])
+    labels = parse_point_labels("A, C", ["A", "B", "C", "D"])
     assert set(labels) == {"A", "C"}
 
 def test_parse_point_labels_none():
-    labels = parse_q5_multi_labels("none", ["A", "B"])
+    labels = parse_point_labels("none", ["A", "B"])
     assert labels == []
 
 
 # --- action_recognition_question ---
-from benchmark.action_recognition_question import heuristic_gt_label, ACTION_CHOICES
+from benchmark.pipeline.questions.action_recognition import heuristic_gt_label, ACTION_CHOICES
 
 def test_heuristic_gt_label_horizontal():
     ee_b = np.array([0.0, 0.0, 0.5])
@@ -76,6 +76,33 @@ def test_heuristic_gt_label_vertical():
     ee_a = np.array([0.0, 0.0, 0.8])
     assert heuristic_gt_label(ee_b, ee_a) == "B"
 
+# --- grid_utils / closed-loop ---
+from benchmark.pipeline.execution.grid import (
+    clamp_move,
+    format_tile,
+    legal_moves,
+    neighbor_tiles,
+    parse_tile,
+    pixel_to_tile,
+)
+
+def test_neighbor_tiles_center_10():
+    n = neighbor_tiles("e5", grid_n=10)
+    assert "e5" not in n
+    assert "e6" in n
+    assert "d5" in n
+
+def test_clamp_move_invalid_snaps():
+    move, inv = clamp_move("e5", "a0", grid_n=10)
+    assert inv is True
+    assert move in legal_moves("e5", 10)
+
+def test_pixel_to_tile_roundtrip():
+    t = pixel_to_tile(100, 50, 200, 100, grid_n=10)
+    c, r = parse_tile(t, 10)
+    assert format_tile(c, r, 10) == t
+
+
 def test_heuristic_gt_label_static():
     ee_b = np.array([0.0, 0.0, 0.5])
     ee_a = np.array([0.0, 0.0, 0.5])
@@ -86,12 +113,12 @@ def test_action_choices_count():
 
 
 # --- temporal_ordering_question ---
-from benchmark.temporal_ordering_question import (
+from benchmark.pipeline.questions.temporal_ordering import (
+    PANEL_LETTERS,
     _order_string,
     _random_wrong_permutations,
+    _select_frames,
     build_shuffled_panels,
-    SLOT_NAMES,
-    PANEL_LETTERS,
 )
 
 def test_order_string():
@@ -106,38 +133,78 @@ def test_random_wrong_permutations_count():
     for w in wrongs:
         assert w != correct
 
+def test_select_frames_dedup_then_sample():
+    rng = np.random.default_rng(0)
+    ref = np.full((32, 32, 3), 0, dtype=np.uint8)
+    pool = [
+        ("pre_grasp", np.full((32, 32, 3), 10, dtype=np.uint8)),  # near ref → drop
+        ("post_lift", np.full((32, 32, 3), 10, dtype=np.uint8)),  # dup of pre_grasp
+        ("settle_0", np.full((32, 32, 3), 50, dtype=np.uint8)),
+        ("settle_1", np.full((32, 32, 3), 80, dtype=np.uint8)),
+        ("settle_2", np.full((32, 32, 3), 120, dtype=np.uint8)),
+        ("post_place", np.full((32, 32, 3), 200, dtype=np.uint8)),
+    ]
+    selected = _select_frames(pool, ref, rng, n=5)
+    slots = [s for s, _ in selected]
+    assert "pre_grasp" not in slots
+    assert "post_lift" not in slots
+    assert len(selected) == 4
+
 def test_build_shuffled_panels_shape():
-    frames = {s: np.zeros((64, 64, 3), dtype=np.uint8) for s in SLOT_NAMES}
+    frames = [
+        ("pre_grasp", np.zeros((64, 64, 3), dtype=np.uint8)),
+        ("settle_0", np.full((64, 64, 3), 40, dtype=np.uint8)),
+        ("post_place", np.full((64, 64, 3), 80, dtype=np.uint8)),
+    ]
+    ref = np.full((64, 64, 3), 128, dtype=np.uint8)
     rng = np.random.default_rng(0)
-    composite, letters, correct_s = build_shuffled_panels(frames, rng)
+    vlm_images, letters, composite = build_shuffled_panels(frames, ref, rng)
     assert composite.ndim == 3
-    assert len(letters) == 5
-    assert isinstance(correct_s, str)
+    assert len(letters) == 3
+    assert len(vlm_images) == 4  # reference + 3 panels
 
 
-# --- completion_proximity_question ---
-from benchmark.completion_proximity_question import (
-    _parse_a_to_e,
-    build_five_panel_composite,
-    SLOT_NAMES as CP_SLOT_NAMES,
+# --- task_completion (Q7 floating at settle) ---
+from benchmark.pipeline.questions.task_completion import (
+    _is_rotation_task,
+    _parse_abc,
+    _success_placement_hint,
 )
+from benchmark.runner.episode_utils import ensure_place_in_task_description
 
-def test_parse_a_to_e_valid():
-    assert _parse_a_to_e("The answer is B.") == "B"
+def test_parse_abc_valid():
+    assert _parse_abc("Answer: B") == "B"
 
-def test_parse_a_to_e_invalid():
-    assert _parse_a_to_e("I don't know") is None
+def test_parse_abc_invalid():
+    assert _parse_abc("I don't know") is None
 
-def test_build_five_panel_composite_shape():
-    frames = {s: np.zeros((64, 64, 3), dtype=np.uint8) for s in CP_SLOT_NAMES}
-    rng = np.random.default_rng(0)
-    composite, gt_letter = build_five_panel_composite(frames, rng)
-    assert composite.ndim == 3
-    assert gt_letter in list("ABCDE")
+def test_is_rotation_task():
+    assert _is_rotation_task("Pick up the pen and rotate counter-clockwise.")
+    assert not _is_rotation_task("Place the object to the right.")
+
+
+def test_ensure_place_in_task_description():
+    assert ensure_place_in_task_description(
+        "Pick up the pen and rotate counter-clockwise."
+    ) == "Pick up the pen and rotate counter-clockwise. Then place it on the ground."
+    assert ensure_place_in_task_description(
+        "Pick up the pen and place it on the ground."
+    ) == "Pick up the pen and place it on the ground."
+    assert ensure_place_in_task_description("Replace the cap") == (
+        "Replace the cap. Then place it on the ground."
+    )
+
+
+def test_success_placement_hint():
+    assert _success_placement_hint(
+        "Pick up the pen and rotate counter-clockwise. Then place it on the ground."
+    ) == "on the ground"
+    assert _success_placement_hint("Place the object to the right") == "to the right side"
+    assert _success_placement_hint("Pick up the mug") == "on the ground"
 
 
 # --- forward_dynamics_utils ---
-from benchmark.forward_dynamics_utils import rgb_is_informative
+from benchmark.pipeline.questions.forward_dynamics.utils import rgb_is_informative
 
 def test_rgb_is_informative_uniform_false():
     flat = np.full((100, 100, 3), 128, dtype=np.uint8)

@@ -1,115 +1,141 @@
-# Benchmark System — Unified Pipeline
+# OpenReal2Sim Benchmark
+
+Pick-and-place evaluation pipeline: Isaac Lab simulation + VLM (Q1–Q7).
+
+## Quick start
+
+```bash
+conda activate issaclab
+cd /home/peiqiduan/OpenReal2Sim/benchmark
+python run_benchmark.py --key video_00210 --vlm-url http://localhost:5000
+```
+
+With a YAML config (recommended for repeated runs):
+
+```bash
+python run_benchmark.py --config configs/example.yaml
+```
+
+---
 
 ## Layout
 
 ```
 benchmark/
-├── sim_env/                    # Infrastructure (copied from demo/)
-│   ├── envs/                   # Environment configs
-│   ├── sim_utils_demo/         # Utilities
-│   ├── sim_base_demo.py        # Base simulator class
-│   ├── sim_env_factory_demo.py # Environment factory
-│   └── sim_heuristic_manip.py  # Manipulation (follow_object_goals skipped)
+├── run_benchmark.py          # entry point
+├── configs/
+│   └── example.yaml          # all knobs with defaults
 │
-├── pipeline/                   # Core pipeline
-│   ├── benchmark_pipeline.py   # BenchmarkPipeline class
-│   └── questions/              # Question implementations
+├── runner/
+│   ├── sim_bootstrap.py      # Isaac Lab env init (shared)
+│   └── tasks/
+│       └── simple_pick_place.py   # full episode orchestration
 │
-├── utils/                      # Utilities
-│   └── vlm_client.py           # VLM client
+├── pipeline/
+│   ├── pipeline.py           # BenchmarkPipeline class
+│   ├── camera_mixin.py       ┐
+│   ├── vlm_mixin.py          ├ BenchmarkPipeline internals
+│   ├── visualizer_mixin.py   ┘
+│   ├── placement_mixin.py    ┘
+│   │
+│   ├── execution/            # physical robot execution
+│   │   ├── grasp_replay.py   # task.json grasp trajectory replay
+│   │   ├── closed_loop.py    # closed-loop VLM placement
+│   │   └── grid.py           # 10×10 tile grid utilities
+│   │
+│   ├── schedule/             # WHEN to ask questions
+│   │   ├── at_settle.py      # Q2–Q5: at settle nodes only
+│   │   └── post_episode.py   # Q6–Q7: after placement completes
+│   │
+│   └── questions/            # HOW each question is asked
+│       ├── grasp.py              # Q1
+│       ├── spatial_relation.py   # Q2
+│       ├── point_labeling.py     # Q3
+│       ├── action_recognition.py # Q4
+│       ├── forward_dynamics/     # Q5
+│       ├── temporal_ordering.py  # Q6
+│       ├── completion_proximity.py # Q7
+│       └── direction_verdict.py  # PDDL geometric scoring (not a VLM Q)
 │
-├── configs/                    # Config files
-├── output/                     # Run outputs (gitignored)
-└── run_benchmark.py            # Entry script
+├── sim_env/                  # Isaac Lab environment wrappers
+└── tests/
+    ├── test_questions.py        # unit tests (no GPU)
+    └── run_integration_test.sh  # full episode test (needs issaclab + GPU)
 ```
 
-## Core class: `BenchmarkPipeline`
+---
 
-```python
-pipeline = BenchmarkPipeline(
-    sim=sim,
-    scene=scene,
-    robot=robot,
-    object_prim=object_prim,
-    camera=camera,
-    sim_cfgs=sim_cfgs,
-    vlm_url="http://localhost:5000",
-    output_dir="output"
-)
+## Question taxonomy
+
+| Q  | Name | When | Enabled by |
+|----|------|------|-----------|
+| Q1 | Grasp MCQ | pre-physics, once | always |
+| Q2 | Spatial relation | settle nodes only | always |
+| Q3 | Point labeling | settle nodes only | always |
+| Q4 | Action recognition | settle nodes only | `--action-recognition` |
+| Q5 | Forward dynamics | settle nodes only | `--forward-dynamics` |
+| Q6 | Temporal ordering | post-episode only | always |
+| Q7 | Completion proximity | post-episode only | always |
+
+**Settle node** = after each IK move finishes and the robot is stationary.
+Q2–Q5 only fire at settle nodes; Q6–Q7 only fire after the full episode.
+
+---
+
+## CLI flags
+
+```
+python run_benchmark.py \
+  --key video_00210 \
+  --vlm-url http://localhost:5000 \
+  --placement-mode ee_com_xy_ground \
+  --place-direction right \
+  --output-tag v1 \
+  \
+  # Optional question families
+  --action-recognition                 # enable Q4
+  --action-recognition-frequency 1     # fire Q4 every N settle nodes (default 1)
+  --forward-dynamics                   # enable Q5
+  \
+  # Placement mode
+  --closed-loop-placement              # VLM steers each IK step
+  --closed-loop-max-steps 8
+  --closed-loop-grid-n 10              # 10×10 or 5×5
+  --closed-loop-connectivity 4         # 4 or 8
+  --floating-at-settle                 # open-loop: Q2–Q5 at settle nodes
+  \
+  # PDDL verdict margins
+  --pddl-margin-initial 0.05
+  --pddl-margin-table 0.03
 ```
 
-### Capabilities
+---
 
-- `reset()` — reset simulator
-- `get_ee_pose()` — end-effector pose
-- `get_object_pose()` — object pose
-- `get_camera_data()` — RGB, depth, segmask
-- `grasp_object(idx)` — execute grasp
-- `lift_object(height)` — lift object
-- `execute_placement(answer)` — execute placement
+## Output
 
-### Main VLM questions (v2: main line + floating questions)
+Each run writes to `benchmark/output/<key>_<tag>/`:
 
-See registrations in `pipeline/question_registry.py`.
+```
+rgb_after_grasp.png
+segmask_after_grasp.png
+placement_debug_*.png
+<key>_results.json           # all Q1–Q7 answers + ground truth
+episode_verdict.json         # pass/fail summary
+pddl_direction_verdict.json
+```
 
-| Id | Description | Entry |
-|----|-------------|-------|
-| Main | Two-round VLM pick-place (grid + desktop/object keypoints) | `ask_q4_waypoint` + `execute_placement` |
-| Q1 | Grasp multiple-choice (query only, no execution) | `ask_q1_grasp_selection`; or `test_q1_generator.py` |
-| Q5 | Which annotated points lie on the object mask | `q5_task_helpers.run_floating_q5_mask_points` (inside `run_benchmark`) |
-| Q6 | EE motion between frames (t−Δ, t), choices A–D; Δ is substeps, not adjacent frames | `q6_two_frame_action.py`; `set_post_apply_actions_hook` |
-| Q7 | One frame per pipeline segment → shuffled A–E panels → pick correct temporal order | `q7_temporal_action_order.py`; `temporal_order_vqa_enabled` |
-| Q8 | Same five panels as Q7 shuffled A–E → which frame is **closest to completion** (`post_place`) | `q8_nearest_to_completion.py` |
-| SimplePosition | Six-way relative pose (camera frame) | `pipeline/questions/simple_position_vqa.py` (embedded in main flow) |
+---
 
-Removed for maintenance: legacy **Q2** (MOKA two-object waypoint), **Q3** (two-frame joint classification); kept only in old backup dirs.
-
-### Verdicts (True / False)
-
-- **Main task** (place left/right per instruction): `output/<key>/pddl_direction_verdict.json` → `pddl_success_for_instruction` (four predicates on world +X plus conjunction with instruction). Summary: `episode_verdict.json` in the same folder.
-- **Q1 / SimplePosition / Q5**: compare sim/segmentation ground truth vs VLM in `question_history`; **not** PDDL goals unless you extend `domain`/`problems`.
-
-### Embedded in main flow (no separate float toggle)
-
-1. **Q1** (before grasp): GT from task `grasp_pose` + `camera_info`; distractors: outside object same orientation as ref, inside object rotated, near edge opposite orientation. See `q1_task_helpers.py`.
-2. **SimplePosition** (before Q4): one random relative-position QA.
-3. **Q5** (before Q4): multi-point-on-mask question; see `q5_task_helpers.py`.
-4. **Q6** (placement, opt-in): **`--q6-move`** plus **`--q6-move-frequency N`** (emit every *N* `apply_actions` substeps; default *N*=12 when the flag is set). Two images are **(t−Δ, t)** with Δ = **`--q6-move-gap`** substeps (default 12), not consecutive frames. Same hook as `move_to_ik` in `execute_placement`.
-5. **Q7** (single five-way over full pick-place): frames — pre-grasp, post-lift, **after arriving at goal**, **stable before gripper opens**, **final steady**; no mid-trajectory substeps (avoids empty crops). `q7_temporal_action_order.py`.
-6. **Q8** (“closest to complete”): same five frames as Q7; ground truth **`post_place`**. `q8_nearest_to_completion.py`.
-
-## Usage
+## Unit tests (no GPU)
 
 ```bash
-# Full pipeline: Q1 → grasp → SimplePosition → Q5 → two waypoint rounds → place → PDDL verdict
-#
-# Multi-GPU: expose a single GPU as cuda:0 (e.g. physical GPU 7):
-CUDA_VISIBLE_DEVICES=7 python run_benchmark.py --task simple_pick_place --key video_00210 --device cuda:0
+conda activate issaclab
+cd /home/peiqiduan/OpenReal2Sim
+pytest benchmark/tests/test_questions.py -v
 ```
 
-Using `--device cuda:7` without `CUDA_VISIBLE_DEVICES` can mismatch CuRobo/Warp vs Isaac; not recommended.
+## Integration test (GPU + Isaac Lab)
 
 ```bash
-# Grasp-selection test only
-python run_benchmark.py --task grasp_only --key video_00100
+bash benchmark/tests/run_integration_test.sh video_00210
 ```
-
-## Status
-
-**Done**
-
-- Infrastructure copied under `benchmark/sim_env/`
-- `BenchmarkPipeline` implemented
-- `VLMClient` implemented
-- Entry script `run_benchmark.py`
-- `sim_heuristic_manip.py`: `follow_object_goals` skipped
-
-**In testing**
-
-- Full end-to-end run (Isaac Sim startup ~90s)
-
-## Relation to the original codebase
-
-- Behavior of legacy `run_q4_waypoint.py` is available via `BenchmarkPipeline`.
-- All question types share one pipeline instance.
-- Programmatic API: call the method for the question you need.

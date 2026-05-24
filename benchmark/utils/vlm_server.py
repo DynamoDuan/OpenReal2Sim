@@ -45,7 +45,21 @@ app = Flask(__name__)
 
 @app.route('/health', methods=['GET'])
 def health():
-    return jsonify({"status": "ok", "model": args.model})
+    return jsonify({"status": "ok", "model": args.model, "port": args.port})
+
+
+@app.route('/reset', methods=['POST'])
+def reset():
+    """
+    Optional client hook between benchmark episode reruns.
+    Server is stateless (history lives on the client); this clears GPU cache only.
+    """
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    return jsonify({"status": "ok", "cleared": "cuda_cache"})
 
 
 @app.route('/query', methods=['POST'])
@@ -55,8 +69,14 @@ def query():
 
     Expects JSON:
     {
-        "image_base64": "...",
-        "prompt": "Your question here"
+        "image_base64": "...",          // single image (legacy)
+        "images_base64": ["...", ...],  // optional multi-image (preferred when >1)
+        "prompt": "Your question here",
+        "history": [  // optional multi-turn context
+            {"role": "user", "text": "...", "image_base64": "..."},
+            {"role": "user", "text": "...", "images_base64": ["...", ...]},
+            {"role": "assistant", "text": "..."}
+        ]
     }
 
     Returns JSON:
@@ -68,15 +88,42 @@ def query():
         data = request.json
         image_base64 = data.get('image_base64')
         prompt = data.get('prompt', 'Describe this image.')
+        history = data.get('history') or []
 
-        # Decode image
-        image_data = base64.b64decode(image_base64)
-        pil_img = Image.open(BytesIO(image_data)).convert('RGB')
+        def _decode_image(b64: str):
+            image_data = base64.b64decode(b64)
+            return Image.open(BytesIO(image_data)).convert('RGB')
 
-        messages = [{'role': 'user', 'content': [
-            {'type': 'image', 'image': pil_img},
-            {'type': 'text', 'text': prompt}
-        ]}]
+        def _images_from_entry(entry: dict) -> list:
+            multi = entry.get('images_base64')
+            if multi:
+                return [_decode_image(b64) for b64 in multi]
+            single = entry.get('image_base64')
+            if single:
+                return [_decode_image(single)]
+            return []
+
+        messages = []
+        for entry in history:
+            role = entry.get('role', 'user')
+            text = entry.get('text', '')
+            hist_imgs = _images_from_entry(entry)
+            if role == 'user' and hist_imgs:
+                content = [{'type': 'image', 'image': img} for img in hist_imgs]
+                content.append({'type': 'text', 'text': text})
+            else:
+                content = text
+            messages.append({'role': role, 'content': content})
+
+        query_imgs = _images_from_entry(data)
+        if not query_imgs and image_base64:
+            query_imgs = [_decode_image(image_base64)]
+        if not query_imgs:
+            return jsonify({"error": "image_base64 or images_base64 required"}), 400
+
+        content = [{'type': 'image', 'image': img} for img in query_imgs]
+        content.append({'type': 'text', 'text': prompt})
+        messages.append({'role': 'user', 'content': content})
 
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = processor(text=[text], images=process_vision_info(messages)[0], return_tensors='pt')

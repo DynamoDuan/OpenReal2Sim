@@ -9,6 +9,7 @@ import json
 from typing import Dict, Any, Optional
 from io import BytesIO
 from PIL import Image
+import numpy as np
 
 
 class VLMClient:
@@ -36,12 +37,17 @@ class VLMClient:
         except Exception as e:
             print(f"[VLMClient] Warning: Could not connect to server: {e}")
 
-    def query(self, image, prompt: str, timeout: int = 60) -> str:
+    def query(
+        self,
+        image,
+        prompt: str,
+        timeout: int = 60,
+    ) -> str:
         """
-        Send image and prompt to VLM server.
+        Send image(s) and prompt to VLM server.
 
         Args:
-            image: RGB image as numpy array
+            image: RGB numpy array, or sequence of arrays for multi-image queries
             prompt: Text prompt
             timeout: Request timeout in seconds
 
@@ -50,20 +56,30 @@ class VLMClient:
         """
         import requests
 
-        # Convert to base64
-        if isinstance(image, str):
-            with open(image, 'rb') as f:
-                image_base64 = base64.b64encode(f.read()).decode('utf-8')
-        else:
-            pil_img = Image.fromarray(image)
+        def _to_b64(arr) -> str:
+            pil_img = Image.fromarray(np.asarray(arr, dtype=np.uint8))
             buffer = BytesIO()
             pil_img.save(buffer, format='PNG')
-            image_base64 = base64.b64encode(buffer.getvalue()).decode('utf-8')
+            return base64.b64encode(buffer.getvalue()).decode('utf-8')
 
-        # Send request
+        if isinstance(image, str):
+            with open(image, 'rb') as f:
+                images_base64 = [base64.b64encode(f.read()).decode('utf-8')]
+        elif isinstance(image, np.ndarray):
+            images_base64 = [_to_b64(image)]
+        else:
+            images_base64 = [_to_b64(item) for item in image]
+
+        payload: dict = {"prompt": prompt}
+        if len(images_base64) == 1:
+            payload["image_base64"] = images_base64[0]
+        else:
+            payload["images_base64"] = images_base64
+            payload["image_base64"] = images_base64[0]
+
         response = requests.post(
             f"{self.server_url}/query",
-            json={"image_base64": image_base64, "prompt": prompt},
+            json=payload,
             timeout=timeout
         )
 

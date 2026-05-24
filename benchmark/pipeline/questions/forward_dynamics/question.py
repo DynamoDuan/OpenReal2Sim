@@ -27,11 +27,10 @@ the robot, rigid objects, deformables) with the **post-release state from the ma
 (arrow-matched) roll-out**, while **keeping the robot** at the distractor's EE pose. So the
 object/table match the main panel's outcome; only the arm differs.
 
-Then we render the camera and ask the VLM:
+Then we render the camera and ask the VLM with **separate images**:
 
-- The **top** image is the original frame with a **yellow arrow** (projected from the EE)
-  showing the queried instantaneous motion direction.
-- The **bottom** row shows four outcomes labeled **A–D** (shuffled mapping to the four moves).
+- Image 1: original frame with a **yellow arrow** (queried motion direction)
+- Images 2–5: four candidate outcomes labeled **A–D** (shuffled mapping to the four moves)
 - **Question:** which letter matches the view after moving in the arrow direction?
 
 Ground truth is the panel whose motion matches the arrow, not PDDL.
@@ -44,7 +43,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import cv2
 import numpy as np
@@ -52,8 +51,8 @@ import torch
 from isaaclab.utils.math import combine_frame_transforms, subtract_frame_transforms
 from scipy.spatial.transform import Rotation
 
-from benchmark.forward_dynamics_validate import print_q9_validation_report, validate_q9_composite_vs_run_refs
-from benchmark.forward_dynamics_utils import rgb_is_informative as _rgb_is_informative  # noqa: F401 (re-exported as local alias)
+from benchmark.pipeline.questions.forward_dynamics.validate import print_q9_validation_report, validate_q9_composite_vs_run_refs
+from benchmark.pipeline.questions.forward_dynamics.utils import rgb_is_informative as _rgb_is_informative  # noqa: F401 (re-exported as local alias)
 
 DIR_NAMES: List[str] = ["forward", "backward", "left", "right"]
 # Horizontal unit directions in **robot base** frame (+Z is up; motion is in XY).
@@ -62,6 +61,17 @@ DIR_BASE_VEC: Dict[str, np.ndarray] = {
     "backward": np.array([-1.0, 0.0, 0.0], dtype=np.float64),
     "left": np.array([0.0, 1.0, 0.0], dtype=np.float64),
     "right": np.array([0.0, -1.0, 0.0], dtype=np.float64),
+}
+
+import math as _math
+# 4-direction 45°-offset diagonal set (used by 5-env round-2 retry).
+_S2H = 0.5 * _math.sqrt(2)
+DIR_NAMES_DIAG: List[str] = ["dir_45", "dir_135", "dir_225", "dir_315"]
+DIR_BASE_VEC_DIAG: Dict[str, np.ndarray] = {
+    "dir_45":  np.array([ _S2H,  _S2H, 0.0], dtype=np.float64),
+    "dir_135": np.array([-_S2H,  _S2H, 0.0], dtype=np.float64),
+    "dir_225": np.array([-_S2H, -_S2H, 0.0], dtype=np.float64),
+    "dir_315": np.array([ _S2H, -_S2H, 0.0], dtype=np.float64),
 }
 
 
@@ -73,20 +83,127 @@ def _letterbox_resize_rgb(
     fill: Tuple[int, int, int] = (28, 28, 32),
 ) -> np.ndarray:
     """Fit ``rgb`` inside ``out_w``x``out_h`` preserving aspect ratio (no stretch)."""
-    img = np.asarray(rgb, dtype=np.uint8)
-    if img.ndim == 2:
-        img = np.stack([img, img, img], axis=-1)
-    elif img.shape[-1] == 4:
-        img = img[:, :, :3]
-    h, w = int(img.shape[0]), int(img.shape[1])
-    ow, oh = max(1, int(out_w)), max(1, int(out_h))
-    scale = min(ow / float(w), oh / float(h))
-    nw = max(1, int(round(w * scale)))
-    nh = max(1, int(round(h * scale)))
-    resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
-    out = np.full((oh, ow, 3), fill, dtype=np.uint8)
-    y0, x0 = (oh - nh) // 2, (ow - nw) // 2
-    out[y0 : y0 + nh, x0 : x0 + nw] = resized
+    from benchmark.pipeline.questions.forward_dynamics.utils import letterbox_resize_rgb  # noqa: PLC0415
+
+    return letterbox_resize_rgb(rgb, out_w, out_h, fill=fill)
+
+
+def _composite_top_height(rgb: np.ndarray, bottom_w: int, *, min_h: int = 160) -> int:
+    from benchmark.pipeline.questions.forward_dynamics.utils import composite_top_height  # noqa: PLC0415
+
+    return composite_top_height(rgb, bottom_w, min_h=min_h)
+
+
+def _get_fingertip_world_env(pipeline: Any, env_id: int) -> Optional[np.ndarray]:
+    """World-frame gripper tip for ``env_id`` (same logic as Q4, per-env bodies)."""
+    from benchmark.pipeline.questions.action_recognition import (  # noqa: PLC0415
+        FRANKA_FINGER_LINK_TIP_EXTENT_M,
+        _approach_axis_world,
+        _gripper_tip_from_ee,
+    )
+
+    try:
+        body_ids = pipeline.manip.robot_entity_cfg.body_ids
+        bi = int(body_ids[0])
+        es = pipeline.robot.data.body_state_w[int(env_id), bi, 0:7].detach().cpu().numpy()
+        ee_pos = es[:3].astype(np.float64)
+        ee_quat = es[3:7].astype(np.float64)
+        names = [str(n) for n in pipeline.robot.body_names]
+        bsw = pipeline.robot.data.body_state_w
+        li = next((i for i, n in enumerate(names) if "leftfinger" in n.lower()), None)
+        ri = next((i for i, n in enumerate(names) if "rightfinger" in n.lower()), None)
+        if li is not None and ri is not None:
+            lp = bsw[int(env_id), li, :3].detach().cpu().numpy().astype(np.float64)
+            rp = bsw[int(env_id), ri, :3].detach().cpu().numpy().astype(np.float64)
+            mid = (lp + rp) * 0.5
+            return mid + _approach_axis_world(ee_quat) * FRANKA_FINGER_LINK_TIP_EXTENT_M
+        return _gripper_tip_from_ee(ee_pos, ee_quat)
+    except Exception:
+        return None
+
+
+def _world_to_camera_env(pipeline: Any, point_world: np.ndarray, env_id: int = 0) -> np.ndarray:
+    """World → camera frame using per-env camera extrinsics (not always env 0)."""
+    from scipy.spatial.transform import Rotation  # noqa: PLC0415
+
+    e = int(env_id)
+    camera_pos = pipeline.camera.data.pos_w[e].detach().cpu().numpy()
+    if hasattr(pipeline.camera.data, "quat_w_opengl"):
+        camera_quat = pipeline.camera.data.quat_w_opengl[e].detach().cpu().numpy()
+    else:
+        camera_quat = pipeline.camera.data.quat_w_world[e].detach().cpu().numpy()
+    R = Rotation.from_quat([camera_quat[1], camera_quat[2], camera_quat[3], camera_quat[0]]).as_matrix()
+    return R.T @ (np.asarray(point_world, dtype=np.float64).reshape(3) - camera_pos)
+
+
+def _project_to_pixel_env(pipeline: Any, point_world: np.ndarray, env_id: int = 0) -> Optional[np.ndarray]:
+    """Project a world point through the camera for ``env_id``."""
+    try:
+        pc = _world_to_camera_env(pipeline, point_world, env_id)
+        if pc[2] >= -1e-3:
+            return None
+        e = int(env_id)
+        fx = pipeline.camera.data.intrinsic_matrices[e, 0, 0].item()
+        fy = pipeline.camera.data.intrinsic_matrices[e, 1, 1].item()
+        cx = pipeline.camera.data.intrinsic_matrices[e, 0, 2].item()
+        cy = pipeline.camera.data.intrinsic_matrices[e, 1, 2].item()
+        u = fx * (pc[0] / -pc[2]) + cx
+        v = cy - fy * (pc[1] / -pc[2])
+        return np.array([u, v], dtype=np.float64)
+    except Exception:
+        return None
+
+
+def _transfer_world_point_between_envs(
+    pipeline: Any,
+    world_pos: np.ndarray,
+    src_env_id: int,
+    dst_env_id: int = 0,
+) -> np.ndarray:
+    """Map a world point on ``src_env`` clone to the equivalent point on ``dst_env``."""
+    origins = pipeline.manip.scene.env_origins.detach().cpu().numpy()
+    local = np.asarray(world_pos, dtype=np.float64).reshape(3) - origins[int(src_env_id)]
+    return origins[int(dst_env_id)] + local
+
+
+def _point_pixel_on_ref(
+    pipeline: Any,
+    world_pos: np.ndarray,
+    src_env_id: int,
+    *,
+    ref_env_id: int = 0,
+) -> Optional[np.ndarray]:
+    """Project a world point onto the ref camera, mapping clone env → ref env."""
+    on_ref = _transfer_world_point_between_envs(pipeline, world_pos, src_env_id, ref_env_id)
+    px = _project_to_pixel_env(pipeline, on_ref, ref_env_id)
+    return np.asarray(px, dtype=np.float64).reshape(2) if px is not None else None
+
+
+def _fingertip_pixel_env(pipeline: Any, env_id: int = 0, *, ref_env_id: int = 0) -> Optional[np.ndarray]:
+    """GraspGen TCP pixel on ref camera (finger midpoint + link tip extent)."""
+    tip = _get_fingertip_world_env(pipeline, env_id)
+    if tip is None:
+        return None
+    return _point_pixel_on_ref(pipeline, tip, env_id, ref_env_id=ref_env_id)
+
+
+def _capture_motion_goal_px_map(
+    pipeline: Any,
+    dir_names: List[str],
+    *,
+    motion_env_ids: Optional[Dict[str, int]] = None,
+    ref_env_id: int = 0,
+) -> Dict[str, np.ndarray]:
+    """Map direction → ref-camera pixel of post-rollout gripper TCP."""
+    out: Dict[str, np.ndarray] = {}
+    for dn in dir_names:
+        src_env = int((motion_env_ids or {}).get(dn, ref_env_id))
+        tip = _get_fingertip_world_env(pipeline, src_env)
+        if tip is None:
+            continue
+        px = _point_pixel_on_ref(pipeline, tip, src_env, ref_env_id=ref_env_id)
+        if px is not None:
+            out[dn] = px
     return out
 
 
@@ -146,7 +263,7 @@ def _weld_object_to_gripper(m: Any) -> Optional[str]:
                     gripper_path = p
                     break
         if gripper_path is None:
-            print("    [WARN] Q9 weld: panda_hand not found in stage", flush=True)
+            print("    [WARN] Q5 weld: panda_hand not found in stage", flush=True)
             return None
 
         # Object prim path from PhysX view (env 0)
@@ -155,7 +272,7 @@ def _weld_object_to_gripper(m: Any) -> Optional[str]:
         except Exception:
             obj_path = None
         if not obj_path:
-            print("    [WARN] Q9 weld: object prim path not found", flush=True)
+            print("    [WARN] Q5 weld: object prim path not found", flush=True)
             return None
 
         # Current world poses from Isaac Lab data buffers
@@ -190,12 +307,12 @@ def _weld_object_to_gripper(m: Any) -> Optional[str]:
         joint.CreateLocalRot1Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
 
         dist = float(np.linalg.norm(p_rel))
-        print(f"    [INFO] Q9 weld: {gripper_path} ← {obj_path}  rel_dist={dist:.3f}m", flush=True)
+        print(f"    [INFO] Q5 weld: {gripper_path} ← {obj_path}  rel_dist={dist:.3f}m", flush=True)
         return joint_path
 
     except Exception as exc:
         import traceback  # noqa: PLC0415
-        print(f"    [WARN] Q9 weld create failed: {exc}", flush=True)
+        print(f"    [WARN] Q5 weld create failed: {exc}", flush=True)
         traceback.print_exc()
         return None
 
@@ -208,46 +325,46 @@ def _remove_grasp_weld(joint_path: str) -> None:
         if stage.GetPrimAtPath(joint_path):
             stage.RemovePrim(joint_path)
     except Exception as exc:
-        print(f"    [WARN] Q9 weld remove: {exc}", flush=True)
+        print(f"    [WARN] Q5 weld remove: {exc}", flush=True)
 
 
 def _flush_rtx_camera_readback(m: Any) -> None:
-    """GPU / Replicator sync before reading camera.data.
+    """GPU / Replicator sync before reading camera.data (Q5 roll-outs)."""
+    from benchmark.pipeline.sim_render_sync import flush_settle_camera
 
-    sim.step() (not sim.render()) is used because only step() runs the full pipeline:
-    physx.simulate → physx.fetch_results → Fabric PhysX→USD sync → _app.update() → RTX.
-    sim.render() alone skips the Fabric sync so articulation and rigid-body USD world
-    transforms stay stale and dynamic objects appear invisible in RTX output.
-    """
-    try:
-        cam = getattr(m, "camera", None)
-        if cam is not None and hasattr(cam, "_is_outdated"):
-            cam._is_outdated.fill_(True)  # noqa: SLF001
-        m.scene.write_data_to_sim()
-        sim = m.sim
-        # Use step() (physics + Fabric sync + render) not just render(); 4 steps is enough.
-        for _ in range(4):
-            if hasattr(sim, "step"):
-                sim.step()
-            elif hasattr(sim, "render"):
-                sim.render()
-        dt = float(getattr(m, "task_dt", getattr(m, "sim_dt", 0.01)))
-        if hasattr(m, "scene") and hasattr(m.scene, "update"):
-            try:
-                m.scene.update(dt)
-            except Exception:
-                pass
-        if cam is not None:
-            if hasattr(cam, "update"):
-                cam.update(dt, force_recompute=True)
-            try:
-                if str(getattr(getattr(m, "sim", None), "device", "")).startswith("cuda"):
-                    torch.cuda.synchronize()
-            except Exception:
-                pass
-            _ = cam.data
-    except Exception:
-        pass
+    flush_settle_camera(m, fabric_steps=4)
+
+
+def _capture_env0_rgb_synced(pipeline: Any) -> np.ndarray:
+    """Read env-0 RGB after a rendered hold + RTX flush (PhysX/camera aligned)."""
+    rgb, _, _ = _capture_env0_arrow_frame(pipeline)
+    return rgb
+
+
+def _capture_env0_arrow_frame(
+    pipeline: Any,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Atomic env-0 RGB + GraspGen TCP anchor (single sync instant)."""
+    from benchmark.pipeline.questions.action_recognition import _get_fingertip_world  # noqa: PLC0415
+    from benchmark.pipeline.sim_render_sync import sync_after_render_off_block
+
+    m = pipeline.manip
+    if m is not None:
+        sync_after_render_off_block(m, gripper_open=False, fabric_steps=4)
+    rgb = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
+    tip = _get_fingertip_world_env(pipeline, 0)
+    if tip is None:
+        tip = _get_fingertip_world(pipeline)
+    if tip is None:
+        raise RuntimeError("gripper tip unavailable")
+    anchor_px = _project_to_pixel_env(pipeline, tip, 0)
+    if anchor_px is None:
+        raise RuntimeError("gripper tip projection failed")
+    return (
+        rgb,
+        np.asarray(anchor_px, dtype=np.float64).reshape(2),
+        np.asarray(tip, dtype=np.float64).reshape(3),
+    )
 
 
 def _parse_mcq_abcd(response: str) -> Optional[str]:
@@ -258,6 +375,127 @@ def _parse_mcq_abcd(response: str) -> Optional[str]:
     if m2 and m2.group(1).upper() in "ABCD":
         return m2.group(1).upper()
     return None
+
+
+_PANEL_LETTERS: List[str] = ["A", "B", "C", "D"]
+
+
+def _draw_panel_letter(img: np.ndarray, letter: str) -> None:
+    """Small A–D badge on the top-left of a candidate panel."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale, thickness = 0.85, 2
+    (tw, th), baseline = cv2.getTextSize(letter, font, scale, thickness)
+    pad = 6
+    x0, y0 = 6, 6
+    x1 = x0 + tw + 2 * pad
+    y1 = y0 + th + baseline + 2 * pad
+    overlay = img.copy()
+    cv2.rectangle(overlay, (x0, y0), (x1, y1), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.72, img, 0.28, 0, img)
+    cv2.putText(
+        img, letter, (x0 + pad, y0 + th + pad),
+        font, scale, (255, 255, 255), thickness, cv2.LINE_AA,
+    )
+
+
+def _build_fd_option_panels(
+    renders: Dict[str, np.ndarray],
+    order: np.ndarray,
+    dir_names: List[str],
+    correct_di: int,
+    panel_w: int,
+    panel_h: int,
+    *,
+    fallback_rgb: Optional[np.ndarray] = None,
+) -> Tuple[List[np.ndarray], str]:
+    panels: List[np.ndarray] = []
+    correct_label = "?"
+    for p in range(len(order)):
+        di = int(order[p])
+        dname = dir_names[di]
+        src = renders.get(dname, fallback_rgb) if fallback_rgb is not None else renders[dname]
+        sm = _letterbox_resize_rgb(src, panel_w, panel_h)
+        letter = _PANEL_LETTERS[p]
+        _draw_panel_letter(sm, letter)
+        if di == correct_di:
+            correct_label = letter
+        panels.append(sm)
+    return panels, correct_label
+
+
+def _compose_fd_gallery(
+    query_rgb: np.ndarray,
+    option_panels: Sequence[np.ndarray],
+    *,
+    panel_w: int,
+    panel_h: int,
+) -> np.ndarray:
+    """Debug/save layout: reference on the left, 2×2 candidate grid on the right."""
+    ref = _letterbox_resize_rgb(query_rgb, panel_w * 2, panel_h * 2)
+    if len(option_panels) == 4:
+        top = np.hstack(option_panels[:2])
+        bot = np.hstack(option_panels[2:4])
+        grid = np.vstack([top, bot])
+    else:
+        grid = np.hstack(option_panels)
+    gap = np.full((max(ref.shape[0], grid.shape[0]), 8, 3), 24, dtype=np.uint8)
+    h = max(ref.shape[0], grid.shape[0])
+    if ref.shape[0] < h:
+        pad = np.full((h - ref.shape[0], ref.shape[1], 3), 24, dtype=np.uint8)
+        ref = np.vstack([ref, pad])
+    if grid.shape[0] < h:
+        pad = np.full((h - grid.shape[0], grid.shape[1], 3), 24, dtype=np.uint8)
+        grid = np.vstack([grid, pad])
+    return np.hstack([ref, gap, grid])
+
+
+def _build_fd_prompt(task_description: str, *, n_options: int = 4) -> str:
+    td = (task_description or "").strip()
+    lead = f"**Pick-and-place instruction:** {td}\n\n" if td else ""
+    letters = "/".join(_PANEL_LETTERS[:n_options])
+    return (
+        lead
+        + "**Forward dynamics:** From one grasped state, imagine a small horizontal "
+        "end-effector motion.\n"
+        "Image 1 shows the current scene with a **yellow arrow** for the gripper's next move.\n"
+        f"Images 2–{n_options + 1} are candidate outcomes labeled **{letters}**.\n"
+        "Each candidate is one possible horizontal move from the same starting state.\n\n"
+        f"Which panel ({letters}) shows the view **after** moving in the arrow direction?\n"
+        "Return exactly one line:\nAnswer: <A|B|C|D>\nExample: Answer: B"
+    )
+
+
+def _maybe_save_fd_debug(
+    pipeline: Any,
+    *,
+    seq: int,
+    ref_rgb: np.ndarray,
+    query_rgb: np.ndarray,
+    gt_rgb: np.ndarray,
+    correct_label: str,
+    correct_name: str,
+    panel_w: int,
+    panel_h: int,
+    pred: Optional[str] = None,
+    ok: Optional[bool] = None,
+) -> None:
+    """Write ref/GT overlay debug PNG when ``pipeline.forward_dynamics_debug`` is set."""
+    from benchmark.pipeline.questions.forward_dynamics.debug import save_forward_dynamics_debug  # noqa: PLC0415
+
+    gt_panel = _letterbox_resize_rgb(gt_rgb, panel_w, panel_h).copy()
+    _draw_panel_letter(gt_panel, correct_label)
+    save_forward_dynamics_debug(
+        pipeline,
+        seq=seq,
+        ref_rgb=ref_rgb,
+        query_rgb=query_rgb,
+        gt_panel_rgb=gt_panel,
+        gt_overlay_rgb=gt_rgb,
+        correct_label=correct_label,
+        correct_motion=correct_name,
+        pred=pred,
+        ok=ok,
+    )
 
 
 def _base_xy_to_world(pipeline: Any, v_base: np.ndarray) -> np.ndarray:
@@ -283,32 +521,117 @@ def _project_world_to_uv(pipeline: Any, p_w: np.ndarray) -> Optional[Tuple[int, 
     return u, v
 
 
+def _get_finger_endpoints_world(pipeline: Any) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """World-frame positions of (left_finger, right_finger); either may be None on failure."""
+    try:
+        bsw = pipeline.robot.data.body_state_w
+        names = [str(n) for n in pipeline.robot.body_names]
+        li = next((i for i, n in enumerate(names) if "leftfinger" in n.lower()), None)
+        ri = next((i for i, n in enumerate(names) if "rightfinger" in n.lower()), None)
+        lp = bsw[0, li, :3].detach().cpu().numpy().astype(np.float64) if li is not None else None
+        rp = bsw[0, ri, :3].detach().cpu().numpy().astype(np.float64) if ri is not None else None
+        return lp, rp
+    except Exception:
+        return None, None
+
+
 def _draw_motion_arrow_on_rgb(
     pipeline: Any,
     rgb: np.ndarray,
     dir_name: str,
-    arrow_len_m: float = 0.07,
+    arrow_len_px: int = 80,
+    *,
+    dir_vec: Optional[np.ndarray] = None,
+    anchor_px: Optional[np.ndarray] = None,
+    tip_world: Optional[np.ndarray] = None,
+    motion_delta_m: Optional[float] = None,
+    goal_px: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Draw a yellow arrow on a copy of ``rgb`` from EE toward EE + dir_world * scale."""
+    """Draw a yellow arrow on ref: TCP → post-IK TCP on the GT option (ref camera).
+
+    When ``goal_px`` is set, it is the ref-camera pixel of the post-IK GraspGen TCP
+    for the selected direction (clone env pose transferred to env0 for projection).
+    Otherwise fall back to projecting ``tip_world + d_w * motion_delta_m``.
+    """
+    from benchmark.pipeline.questions.action_recognition import (  # noqa: PLC0415
+        _get_fingertip_world,
+        _project_to_pixel,
+    )
+    from benchmark.pipeline.sim_render_sync import sync_after_render_off_block
+
     img = np.asarray(rgb, dtype=np.uint8).copy()
     if img.ndim == 2:
         img = np.stack([img, img, img], axis=-1)
     h, w = img.shape[:2]
-    ee_p, _ = pipeline.get_ee_pose()
-    ee_p = np.asarray(ee_p, dtype=np.float64).reshape(3)
-    d_w = _base_xy_to_world(pipeline, DIR_BASE_VEC[dir_name])
-    uv0 = _project_world_to_uv(pipeline, ee_p)
-    uv1 = _project_world_to_uv(pipeline, ee_p + d_w * float(arrow_len_m))
     bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-    if uv0 is not None and uv1 is not None:
-        u0 = int(np.clip(uv0[0], 0, w - 1))
-        v0 = int(np.clip(uv0[1], 0, h - 1))
-        u1 = int(np.clip(uv1[0], 0, w - 1))
-        v1 = int(np.clip(uv1[1], 0, h - 1))
-        cv2.arrowedLine(bgr, (u0, v0), (u1, v1), (0, 255, 255), 4, tipLength=0.25)
+
+    if dir_vec is not None:
+        base_vec = np.asarray(dir_vec, dtype=np.float64).reshape(3)
+    elif dir_name in DIR_BASE_VEC:
+        base_vec = DIR_BASE_VEC[dir_name]
+    elif dir_name in DIR_BASE_VEC_DIAG:
+        base_vec = DIR_BASE_VEC_DIAG[dir_name]
     else:
-        cv2.putText(bgr, f"arrow:{dir_name}", (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
-    cv2.putText(bgr, "EE motion (horizontal, base frame)", (12, h - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+        base_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    d_w = _base_xy_to_world(pipeline, base_vec)
+
+    if anchor_px is not None and tip_world is not None:
+        anchor_arr = np.asarray(anchor_px, dtype=np.float64).reshape(2)
+        tip_arr = np.asarray(tip_world, dtype=np.float64).reshape(3)
+    else:
+        manip = getattr(pipeline, "manip", None)
+        if manip is not None:
+            sync_after_render_off_block(manip, gripper_open=False, fabric_steps=4)
+        try:
+            tip_arr = _get_fingertip_world(pipeline)
+            if tip_arr is None:
+                return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        except Exception:
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        anchor_arr = _project_to_pixel(pipeline, tip_arr)
+        if anchor_arr is None:
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    ox = int(round(float(np.clip(anchor_arr[0], 5, w - 6))))
+    oy = int(round(float(np.clip(anchor_arr[1], 5, h - 6))))
+
+    if goal_px is not None:
+        dpx = np.asarray(goal_px, dtype=np.float64).reshape(2) - np.array([ox, oy], dtype=np.float64)
+        norm = float(np.linalg.norm(dpx))
+        if norm < 1e-3:
+            dpx = np.array([0.0, float(arrow_len_px)])
+    elif motion_delta_m is not None:
+        tip_goal = tip_arr + d_w * float(motion_delta_m)
+        goal_px_calc = _project_to_pixel(pipeline, tip_goal)
+        if goal_px_calc is not None:
+            dpx = np.asarray(goal_px_calc, dtype=np.float64).reshape(2) - np.array([ox, oy], dtype=np.float64)
+            norm = float(np.linalg.norm(dpx))
+            if norm > 1e-3:
+                if norm < 12.0:
+                    dpx = dpx / norm * float(arrow_len_px)
+            else:
+                dpx = np.array([0.0, float(arrow_len_px)])
+        else:
+            dpx = np.array([0.0, float(arrow_len_px)])
+    else:
+        tip_goal = tip_arr + d_w * 0.05
+        goal_px_calc = _project_to_pixel(pipeline, tip_goal)
+        if goal_px_calc is not None:
+            dpx = np.asarray(goal_px_calc, dtype=np.float64).reshape(2) - np.array([ox, oy], dtype=np.float64)
+            norm = float(np.linalg.norm(dpx))
+            if norm > 1e-3:
+                dpx = dpx / norm * float(arrow_len_px)
+            else:
+                dpx = np.array([0.0, float(arrow_len_px)])
+        else:
+            dpx = np.array([0.0, float(arrow_len_px)])
+
+    ex = int(np.clip(ox + dpx[0], 5, w - 6))
+    ey = int(np.clip(oy + dpx[1], 5, h - 6))
+
+    cv2.arrowedLine(bgr, (ox, oy), (ex, ey), (0, 255, 255), 4, tipLength=0.28, line_type=cv2.LINE_AA)
+    cv2.circle(bgr, (ox, oy), 6, (0, 255, 255), -1)
+
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
@@ -390,7 +713,7 @@ def _restore_to_snap(
     Velocities are zeroed after reset because checkpoints captured mid-motion can carry
     high joint/object velocities that would destabilise the scene (objects flying off the
     table, arm swinging). Starting from rest at the snapshot poses is the correct
-    interpretation for a counterfactual Q9 roll-out.
+    interpretation for a counterfactual Q5 roll-out.
 
     When ``env_ids`` is None all envs are reset; otherwise only the specified subset.
     """
@@ -530,7 +853,7 @@ def _stick_all_envs_object_to_ee(
     obj_pos_b: np.ndarray,
     obj_quat_b: np.ndarray,
 ) -> None:
-    """Re-couple the grasped object to the EE in every env instance (batched Q9)."""
+    """Re-couple the grasped object to the EE in every env instance (batched Q5)."""
     device = m.sim.device
     B = int(min(m.scene.num_envs, m.object_prim.data.root_state_w.shape[0], m.robot.data.body_state_w.shape[0]))
     hand_idx = _ee_hand_body_index(m)
@@ -543,7 +866,7 @@ def _stick_all_envs_object_to_ee(
     z6 = torch.zeros((B, 6), device=device, dtype=torch.float32)
     env_ids = torch.arange(B, device=device, dtype=torch.long)
     if B != int(m.scene.num_envs):
-        print(f"    [WARN] Q9 batched: capped env write B={B} < scene.num_envs={m.scene.num_envs}", flush=True)
+        print(f"    [WARN] Q5 batched: capped env write B={B} < scene.num_envs={m.scene.num_envs}", flush=True)
     m.object_prim.write_root_pose_to_sim(pose, env_ids=env_ids)
     m.object_prim.write_root_velocity_to_sim(z6, env_ids=env_ids)
     m.object_prim.write_data_to_sim()
@@ -656,7 +979,7 @@ def _scene_robot_articulation_key(m: Any) -> str:
         for name, art in m.scene._articulations.items():
             if getattr(getattr(art, "cfg", None), "prim_path", None) == r_prim:
                 return str(name)
-    raise RuntimeError(f"Q9: could not resolve robot articulation key; articulations={list(m.scene._articulations)!r}")
+    raise RuntimeError(f"Q5: could not resolve robot articulation key; articulations={list(m.scene._articulations)!r}")
 
 
 def _merge_main_release_robot_from_current(
@@ -682,7 +1005,7 @@ def _rollout_q9_nudge_and_release(
     *,
     open_gripper_after_move: bool = True,
     post_release_steps: int = 45,
-) -> Tuple[np.ndarray, Dict[str, Any]]:
+) -> Tuple[np.ndarray, Dict[str, Any], Optional[np.ndarray]]:
     """Restore snap, stick object to EE each IK step, optional release.
 
     obj_pos_in_ee is computed RIGHT AFTER _restore_to_snap while the object is still
@@ -752,8 +1075,9 @@ def _rollout_q9_nudge_and_release(
     ee_p_after, _ = pipeline.get_ee_pose()
     print(f"    [DBG] after flush:   EE={np.round(ee_p_after,3)} obj_world={np.round(obj_w_after,3)}", flush=True)
     rgb = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
+    tip_goal_px = _fingertip_pixel_env(pipeline, 0)
     st = _deep_clone_scene_state(m.scene.get_state(is_relative=False))
-    return rgb, st
+    return rgb, st, tip_goal_px
 
 
 def _render_distractor_panel_with_main_world(
@@ -771,7 +1095,7 @@ def _render_distractor_panel_with_main_world(
 ) -> np.ndarray:
     """Run nudge+release for dir_name, then overwrite non-robot scene with main_release_state."""
     m = pipeline.manip
-    _, cur_state = _rollout_q9_nudge_and_release(
+    _, cur_state, _ = _rollout_q9_nudge_and_release(
         pipeline, snap, dir_name, delta_m, ik_steps,
         open_gripper_after_move=open_gripper_after_move, post_release_steps=post_release_steps,
     )
@@ -787,7 +1111,7 @@ def _run_forward_dynamics_with_snap(
     rng: np.random.Generator,
     task_description: Optional[str],
     *,
-    delta_m: float = 0.055,
+    delta_m: float = 0.15,
     ik_steps: int = 100,
     panel_h: int = 240,
     panel_w: int = 360,
@@ -798,7 +1122,7 @@ def _run_forward_dynamics_with_snap(
     require_informative_rgb: bool = False,
     extra_log: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Core Q9 VLM emit given a physics snapshot ``snap`` on the sim device.
+    """Core Q5 VLM emit given a physics snapshot ``snap`` on the sim device.
 
     ``pipeline`` must expose: ``manip``, ``robot``, ``camera``, ``get_camera_data``,
     ``get_ee_pose``, ``output_dir``, ``question_history``, ``_query_vlm``,
@@ -809,22 +1133,30 @@ def _run_forward_dynamics_with_snap(
         return
 
     if require_informative_rgb and not _rgb_is_informative(pipeline.get_camera_data(env_id=0)["rgb"]):
-        print("    [INFO] Q9 forward dynamics: skip (RGB not informative after replay prime)")
+        print("    [INFO] Q5 forward dynamics: skip (RGB not informative after replay prime)")
         return
 
     b_env = int(m.scene.num_envs)
-    if b_env not in (1, 4):
-        print(f"    [INFO] Q9 forward dynamics: skip (scene.num_envs={b_env}; need 1 or 4)")
+    if b_env == 5:
+        run_batched_forward_dynamics(
+            pipeline, rng, task_description,
+            delta_m=delta_m, panel_h=panel_h, panel_w=panel_w,
+        )
+        return
+    if b_env == 4:
+        print("    [INFO] Q5 forward dynamics: skip (4-env removed; use num_envs=5)")
+        return
+    if b_env not in (1,):
+        print(f"    [INFO] Q5 forward dynamics: skip (scene.num_envs={b_env}; need 1 or 5)")
         return
 
     _flush_rtx_camera_readback(m)
-    ref_rgb = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
+    fallback_rgb = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
 
     correct_di = int(rng.integers(0, 4))
     correct_name = DIR_NAMES[correct_di]
 
-    use_multi = b_env == 4
-    align_eff = bool(align_distractors_to_main_release) and (not use_multi)
+    align_eff = bool(align_distractors_to_main_release)
 
     main_release_state: Optional[Dict[str, Any]] = None
     robot_key_for_log = ""
@@ -832,135 +1164,103 @@ def _run_forward_dynamics_with_snap(
     try:
         m.clear_post_apply_actions_hook()
         renders: Dict[str, np.ndarray] = {}
+        tip_goal_px: Dict[str, np.ndarray] = {}
 
-        if use_multi:
-            print("    [INFO] Q9: batched four-env roll-outs (env0=forward … env3=right)", flush=True)
-            renders, robot_key_for_log = _rollout_q9_batched_four_clone_envs(
-                pipeline, snap, delta_m=delta_m, ik_steps=ik_steps,
-                obj_pos_in_ee=np.zeros(3), obj_quat_in_ee=np.array([1., 0., 0., 0.]),
+        robot_key = _scene_robot_articulation_key(m)
+        robot_key_for_log = robot_key
+        try:
+            main_rgb, main_release_state, main_tip_px = _rollout_q9_nudge_and_release(
+                pipeline, snap, correct_name, delta_m=delta_m, ik_steps=ik_steps,
                 open_gripper_after_move=open_gripper_after_move, post_release_steps=post_release_steps,
             )
-        else:
-            robot_key = _scene_robot_articulation_key(m)
-            robot_key_for_log = robot_key
-            try:
-                main_rgb, main_release_state = _rollout_q9_nudge_and_release(
-                    pipeline, snap, correct_name, delta_m=delta_m, ik_steps=ik_steps,
-                    open_gripper_after_move=open_gripper_after_move, post_release_steps=post_release_steps,
-                )
-                renders[correct_name] = main_rgb
-            except Exception as e:  # noqa: BLE001
-                print(f"    [WARN] Q9 main roll-out '{correct_name}': {e}")
-                renders[correct_name] = ref_rgb.copy()
-                main_release_state = None
+            renders[correct_name] = main_rgb
+            if main_tip_px is not None:
+                tip_goal_px[correct_name] = main_tip_px
+        except Exception as e:  # noqa: BLE001
+            print(f"    [WARN] Q5 main roll-out '{correct_name}': {e}")
+            renders[correct_name] = fallback_rgb.copy()
+            main_release_state = None
 
-            for name in DIR_NAMES:
-                if name == correct_name:
-                    continue
-                try:
-                    if align_eff and main_release_state is not None and open_gripper_after_move:
-                        renders[name] = _render_distractor_panel_with_main_world(
-                            pipeline, snap, name, delta_m=delta_m, ik_steps=ik_steps,
-                            main_release_state=main_release_state, robot_key=robot_key,
-                            open_gripper_after_move=open_gripper_after_move,
-                            post_release_steps=post_release_steps, merge_settle_steps=merge_settle_steps,
-                        )
-                    else:
-                        rgb_only, _ = _rollout_q9_nudge_and_release(
-                            pipeline, snap, name, delta_m=delta_m, ik_steps=ik_steps,
-                            open_gripper_after_move=open_gripper_after_move, post_release_steps=post_release_steps,
-                        )
-                        renders[name] = rgb_only
-                except Exception as e:  # noqa: BLE001
-                    print(f"    [WARN] Q9 distractor render '{name}': {e}")
-                    renders[name] = ref_rgb.copy()
+        for name in DIR_NAMES:
+            if name == correct_name:
+                continue
+            try:
+                if align_eff and main_release_state is not None and open_gripper_after_move:
+                    renders[name] = _render_distractor_panel_with_main_world(
+                        pipeline, snap, name, delta_m=delta_m, ik_steps=ik_steps,
+                        main_release_state=main_release_state, robot_key=robot_key,
+                        open_gripper_after_move=open_gripper_after_move,
+                        post_release_steps=post_release_steps, merge_settle_steps=merge_settle_steps,
+                    )
+                else:
+                    rgb_only, _, px = _rollout_q9_nudge_and_release(
+                        pipeline, snap, name, delta_m=delta_m, ik_steps=ik_steps,
+                        open_gripper_after_move=open_gripper_after_move, post_release_steps=post_release_steps,
+                    )
+                    renders[name] = rgb_only
+                    if px is not None:
+                        tip_goal_px[name] = px
+            except Exception as e:  # noqa: BLE001
+                print(f"    [WARN] Q5 distractor render '{name}': {e}")
+                renders[name] = fallback_rgb.copy()
     finally:
         if hook is not None:
             m.set_post_apply_actions_hook(hook, reset_index=True)
 
-    if use_multi:
-        try:
-            _broadcast_env0_to_clones(m, settle_steps=2)
-            print("    [INFO] Q9 exit: clones re-synced from env 0.", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"    [WARN] Q9 exit broadcast failed (env 0 intact): {e}", flush=True)
-    else:
-        _restore_to_snap(m, snap)
+    _restore_to_snap(m, snap)
 
     if align_eff and open_gripper_after_move and main_release_state is not None:
-        print(f"    [INFO] Q9: distractor panels use main post-release world + per-direction robot (robot_key={robot_key_for_log!r})")
+        print(f"    [INFO] Q5: distractor panels use main post-release world + per-direction robot (robot_key={robot_key_for_log!r})")
 
+    ref_rgb, anchor_px, tip_world = _capture_env0_arrow_frame(pipeline)
     seq = int(getattr(pipeline, "_fd_emit_seq", 0))
     setattr(pipeline, "_fd_emit_seq", seq + 1)
-    query_rgb = _draw_motion_arrow_on_rgb(pipeline, ref_rgb, correct_name)
+    query_rgb = _draw_motion_arrow_on_rgb(
+        pipeline, ref_rgb, correct_name, anchor_px=anchor_px, tip_world=tip_world,
+        motion_delta_m=delta_m, goal_px=tip_goal_px.get(correct_name),
+    )
 
     order = rng.permutation(4)
-    letters = ["A", "B", "C", "D"]
-    row_panels = []
-    correct_label = "?"
-    for p in range(4):
-        di = int(order[p])
-        dname = DIR_NAMES[di]
-        sm = _letterbox_resize_rgb(renders[dname], panel_w, panel_h)
-        lab = letters[p]
-        if di == correct_di:
-            correct_label = lab
-        cv2.putText(sm, f"Panel {lab}", (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 100), 2)
-        row_panels.append(sm)
-    bottom = np.hstack(row_panels)
-    tw = bottom.shape[1]
-    th_top = max(int(panel_h * 1.2), 160)
-    composite = np.vstack([_letterbox_resize_rgb(query_rgb, tw, th_top), bottom])
+    option_panels, correct_label = _build_fd_option_panels(
+        renders, order, DIR_NAMES, correct_di, panel_w, panel_h,
+    )
+    gallery = _compose_fd_gallery(query_rgb, option_panels, panel_w=panel_w, panel_h=panel_h)
+    vlm_images = [query_rgb] + option_panels
 
-    _vd = validate_q9_composite_vs_run_refs(composite, pipeline.output_dir)
+    _vd = validate_q9_composite_vs_run_refs(gallery, pipeline.output_dir)
     print_q9_validation_report(_vd)
-    if _vd.get("warn") and use_multi:
+    if _vd.get("warn"):
         print(
-            "    [HINT] Multi-env RTX panel check failed. Re-run Launcher 2 with --single-env-serial "
-            "for correct robot/object in camera RGB.",
+            "    [HINT] Q5 panel validation warning — check forward_dynamics_panels refs.",
             flush=True,
         )
 
     td = (task_description or "").strip()
-    lead = f"**Pick-and-place instruction:** {td}\n\n" if td else ""
-    release_note = (
-        "Then the gripper **opens** (releases the object) and physics settles briefly before the photo.\n"
-        if open_gripper_after_move else ""
-    )
-    sync_note = (
-        "**Panel construction:** For **three** of the four bottom images, the **object and the rest "
-        "of the scene** are taken from the **true outcome** of moving in the **arrow** direction and "
-        "then releasing. The **robot arm** in those three reflects one of the **other** horizontal "
-        "moves. **One** bottom image is the fully self-consistent render for its column's move.\n"
-        if align_eff and open_gripper_after_move and main_release_state is not None else ""
-    )
-    prompt = (
-        lead
-        + "**Forward dynamics:** From one grasped state, imagine a small **horizontal** "
-        "end-effector motion in the robot base XY plane.\n"
-        "The **top** image is the current view with a **yellow arrow**: it shows the direction "
-        "the gripper will move **next** (forward = +base X, backward = −base X, left = +base Y, "
-        "right = −base Y).\n"
-        + release_note + sync_note
-        + "The **bottom** row has four images **A–D** (left to right). Each column corresponds to "
-        "**one** of the four axis-aligned moves from the **same** initial grasped state.\n\n"
-        "Which panel (A, B, C, or D) matches the view **after** moving in the arrow direction?\n"
-        "Reply with a single letter after the word Answer:\n\nAnswer:"
-    )
+    prompt = _build_fd_prompt(td)
 
     try:
-        raw = pipeline._query_vlm(composite, prompt)
+        raw = pipeline._query_vlm(vlm_images, prompt, use_history=False)
     except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] Q9 VLM failed: {e}")
+        print(f"    [WARN] Q5 VLM failed: {e}")
         return
 
     pred = _parse_mcq_abcd(raw) or "?"
     ok = pred == correct_label
     out_img = pipeline.output_dir / f"forward_dynamics_panels_{seq:04d}.png"
     try:
-        cv2.imwrite(str(out_img), cv2.cvtColor(composite, cv2.COLOR_RGB2BGR))
+        from benchmark.pipeline.questions.qa_overlay import stamp_qa
+        _fd_ann = stamp_qa(
+            gallery, "Which panel matches arrow direction?",
+            correct_label + f"({correct_name})", pred, ok=ok,
+        )
+        cv2.imwrite(str(out_img), cv2.cvtColor(_fd_ann, cv2.COLOR_RGB2BGR))
     except Exception:
-        pass
+        cv2.imwrite(str(out_img), cv2.cvtColor(gallery, cv2.COLOR_RGB2BGR))
+    _maybe_save_fd_debug(
+        pipeline, seq=seq, ref_rgb=ref_rgb, query_rgb=query_rgb,
+        gt_rgb=renders[correct_name], correct_label=correct_label, correct_name=correct_name,
+        panel_w=panel_w, panel_h=panel_h, pred=pred, ok=ok,
+    )
 
     entry: Dict[str, Any] = {
         "question_type": "forward_dynamics",
@@ -977,9 +1277,9 @@ def _run_forward_dynamics_with_snap(
         "post_release_steps": int(post_release_steps),
         "align_distractors_to_main_release": bool(align_distractors_to_main_release),
         "merge_settle_steps": int(merge_settle_steps),
-        "multi_env_batched": bool(use_multi),
+        "multi_env_batched": False,
         "scene_num_envs": int(b_env),
-        "host_env_not_reset_to": bool(use_multi),
+        "host_env_not_reset_to": False,
         "raw_response": raw,
         "timestamp": time.time(),
     }
@@ -991,7 +1291,7 @@ def _run_forward_dynamics_with_snap(
         if k in _vd
     }
     pipeline.question_history.append(entry)
-    print(f"    [INFO] Q9: motion={correct_name}, VLM={pred} GT={correct_label} -> {'ok' if ok else 'mismatch'}")
+    print(f"    [INFO] Q5: motion={correct_name}, VLM={pred} GT={correct_label} -> {'ok' if ok else 'mismatch'}")
 
 
 def run_forward_dynamics_question(
@@ -999,7 +1299,7 @@ def run_forward_dynamics_question(
     rng: Optional[np.random.Generator] = None,
     task_description: Optional[str] = None,
     *,
-    delta_m: float = 0.055,
+    delta_m: float = 0.15,
     ik_steps: int = 100,
     panel_h: int = 240,
     panel_w: int = 360,
@@ -1008,27 +1308,28 @@ def run_forward_dynamics_question(
     align_distractors_to_main_release: bool = True,
     merge_settle_steps: int = 14,
 ) -> None:
-    """Emit one floating Q9 VLM question from the current sim state.
+    """Emit one floating Q5 VLM question from the current sim state.
 
-    With ``scene.num_envs == 4`` uses one batched roll-out; with B==1 uses four serial roll-outs.
+    ``num_envs=5`` → ``run_batched_forward_dynamics``; ``num_envs=1`` → serial roll-outs.
     """
     rng = rng or np.random.default_rng()
     m = pipeline.manip
     if m is None:
-        print("    [INFO] Q9 forward dynamics: skip (no manip)")
+        print("    [INFO] Q5 forward dynamics: skip (no manip)")
         return
     if not _rgb_is_informative(pipeline.get_camera_data(env_id=0)["rgb"]):
-        print("    [INFO] Q9 forward dynamics: skip (current RGB not informative)")
+        print("    [INFO] Q5 forward dynamics: skip (current RGB not informative)")
         return
     b_env = int(m.scene.num_envs)
-    if b_env not in (1, 4):
-        print(f"    [INFO] Q9 forward dynamics: skip (scene.num_envs={b_env}; need 1 or 4)")
+    if b_env == 5:
+        run_batched_forward_dynamics(
+            pipeline, rng, task_description,
+            delta_m=delta_m, panel_h=panel_h, panel_w=panel_w,
+        )
         return
-    if b_env >= 4:
-        try:
-            _broadcast_env0_to_clones(m, settle_steps=2)
-        except Exception as e:  # noqa: BLE001
-            print(f"    [WARN] Q9 pre-rollout broadcast failed: {e}", flush=True)
+    if b_env not in (1,):
+        print(f"    [INFO] Q5 forward dynamics: skip (scene.num_envs={b_env}; need 1 or 5)")
+        return
     snap = _snapshot_physics(m)
     _run_forward_dynamics_with_snap(
         pipeline, snap, rng, task_description,
@@ -1047,7 +1348,7 @@ def make_forward_dynamics_approach_hook(
     ik_steps_est: int = 50,
     ee_dist_threshold: float = 0.20,
 ) -> Any:
-    """Return a ``set_mid_move_to_ik_hook``-compatible callback that fires Q9 inline
+    """Return a ``set_mid_move_to_ik_hook``-compatible callback that fires Q5 inline
     at ``n_fires`` evenly-spaced positions during a CuRobo trajectory.
 
     Fire positions are computed dynamically from manip._motion_plan_total_steps
@@ -1067,7 +1368,7 @@ def make_forward_dynamics_approach_hook(
             int(x) for x in rng.choice(candidates, size=min(n_fires, len(candidates)), replace=False)
         )
         state["fire_set"] = set(chosen)
-        print(f"  [Q9] approach hook: T={T}, will fire at steps {chosen}", flush=True)
+        print(f"  [Q5] approach hook: T={T}, will fire at steps {chosen}", flush=True)
 
     def hook(manip: Any, step_idx: int, pos: Any, quat: Any, grip: Any) -> None:
         if state["fired"] >= n_fires:
@@ -1086,13 +1387,13 @@ def make_forward_dynamics_approach_hook(
         except Exception:
             dist = 0.0
         if dist > float(ee_dist_threshold):
-            print(f"  [Q9] skip step {step_idx}: object {dist:.3f}m from EE", flush=True)
+            print(f"  [Q5] skip step {step_idx}: object {dist:.3f}m from EE", flush=True)
             return
         state["fired"] += 1
-        print(f"  [Q9] approach hook firing ({state['fired']}/{n_fires}) at step {step_idx}", flush=True)
+        print(f"  [Q5] approach hook firing ({state['fired']}/{n_fires}) at step {step_idx}", flush=True)
         q9_rng = np.random.default_rng()
         m = pipeline.manip
-        if m is not None and m.scene.num_envs >= 5:
+        if m is not None and m.scene.num_envs == 5:
             run_batched_forward_dynamics(pipeline, q9_rng, task_description)
         else:
             run_inline_forward_dynamics(pipeline, q9_rng, task_description)
@@ -1110,7 +1411,7 @@ def run_inline_forward_dynamics(
     panel_h: int = 240,
     panel_w: int = 360,
 ) -> None:
-    """Inline Q9: move arm in 4 directions from live-grasped state, capture, then move back.
+    """Inline Q5: move arm in 4 directions from live-grasped state, capture, then move back.
 
     Call right after manip.inference() (post-grasp-lift) while the gripper has live physics
     contact with the object. No checkpoint restore, no sticking — the arm genuinely holds
@@ -1121,7 +1422,7 @@ def run_inline_forward_dynamics(
     rng = rng or np.random.default_rng()
     m = pipeline.manip
     if m is None:
-        print("    [INFO] Q9 inline: skip (no manip)", flush=True)
+        print("    [INFO] Q5 inline: skip (no manip)", flush=True)
         return
 
     # Let contact forces settle before capturing or moving.
@@ -1130,10 +1431,10 @@ def run_inline_forward_dynamics(
 
     _flush_rtx_camera_readback(m)
     if not _rgb_is_informative(pipeline.get_camera_data(env_id=0)["rgb"]):
-        print("    [INFO] Q9 inline: skip (current RGB not informative)", flush=True)
+        print("    [INFO] Q5 inline: skip (current RGB not informative)", flush=True)
         return
 
-    ref_rgb = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
+    fallback_rgb = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
     ee_orig_p_raw, ee_orig_q_raw = pipeline.get_ee_pose()
     ee_orig_p = np.asarray(ee_orig_p_raw, dtype=np.float64).reshape(3)
     ee_orig_q = np.asarray(ee_orig_q_raw, dtype=np.float64).reshape(4)
@@ -1144,6 +1445,7 @@ def run_inline_forward_dynamics(
     hook = getattr(m, "_post_apply_actions_hook", None)
     mid_hook = getattr(m, "_mid_move_to_ik_hook", None)
     renders: Dict[str, np.ndarray] = {}
+    tip_goal_px: Dict[str, np.ndarray] = {}
     try:
         if hasattr(m, "clear_post_apply_actions_hook"):
             m.clear_post_apply_actions_hook()
@@ -1172,7 +1474,10 @@ def run_inline_forward_dynamics(
                 m.wait(gripper_open=False, steps=10)
             _flush_rtx_camera_readback(m)
             renders[dir_name] = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
-            print(f"    [Q9] captured {dir_name}", flush=True)
+            px = _fingertip_pixel_env(pipeline, 0)
+            if px is not None:
+                tip_goal_px[dir_name] = px
+            print(f"    [Q5] captured {dir_name}", flush=True)
 
             # Restore scene state — pass explicit env_ids tensor (not slice) to avoid .to() error.
             scene.reset_to(snap, env_ids=all_env_ids)
@@ -1187,57 +1492,55 @@ def run_inline_forward_dynamics(
 
     correct_di = int(rng.integers(0, 4))
     correct_name = DIR_NAMES[correct_di]
+    ref_rgb, anchor_px, tip_world = _capture_env0_arrow_frame(pipeline)
     seq = int(getattr(pipeline, "_fd_emit_seq", 0))
     setattr(pipeline, "_fd_emit_seq", seq + 1)
-    query_rgb = _draw_motion_arrow_on_rgb(pipeline, ref_rgb, correct_name)
-
-    order = rng.permutation(4)
-    letters = ["A", "B", "C", "D"]
-    row_panels: List[np.ndarray] = []
-    correct_label = "?"
-    for p in range(4):
-        di = int(order[p])
-        dname = DIR_NAMES[di]
-        sm = _letterbox_resize_rgb(renders[dname], panel_w, panel_h)
-        lab = letters[p]
-        if di == correct_di:
-            correct_label = lab
-        cv2.putText(sm, f"Panel {lab}", (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 100), 2)
-        row_panels.append(sm)
-    bottom = np.hstack(row_panels)
-    tw = bottom.shape[1]
-    th_top = max(int(panel_h * 1.2), 160)
-    composite = np.vstack([_letterbox_resize_rgb(query_rgb, tw, th_top), bottom])
-
-    out_img = pipeline.output_dir / f"forward_dynamics_panels_{seq:04d}.png"
-    try:
-        cv2.imwrite(str(out_img), cv2.cvtColor(composite, cv2.COLOR_RGB2BGR))
-    except Exception:
-        pass
-
-    td = (task_description or "").strip()
-    lead = f"**Pick-and-place instruction:** {td}\n\n" if td else ""
-    prompt = (
-        lead
-        + "**Forward dynamics:** From one grasped state, imagine a small **horizontal** "
-        "end-effector motion in the robot base XY plane.\n"
-        "The **top** image is the current view with a **yellow arrow**: it shows the direction "
-        "the gripper will move **next** (forward = +base X, backward = −base X, left = +base Y, "
-        "right = −base Y).\n"
-        "The **bottom** row has four images **A–D** (left to right). Each column corresponds to "
-        "**one** of the four axis-aligned moves from the **same** initial grasped state.\n\n"
-        "Which panel (A, B, C, or D) matches the view **after** moving in the arrow direction?\n"
-        "Reply with a single letter after the word Answer:\n\nAnswer:"
+    query_rgb = _draw_motion_arrow_on_rgb(
+        pipeline, ref_rgb, correct_name, anchor_px=anchor_px, tip_world=tip_world,
+        motion_delta_m=delta_m, goal_px=tip_goal_px.get(correct_name),
     )
 
+    order = rng.permutation(4)
+    option_panels, correct_label = _build_fd_option_panels(
+        renders, order, DIR_NAMES, correct_di, panel_w, panel_h,
+        fallback_rgb=fallback_rgb,
+    )
+    gallery = _compose_fd_gallery(query_rgb, option_panels, panel_w=panel_w, panel_h=panel_h)
+    vlm_images = [query_rgb] + option_panels
+
+    out_img = pipeline.output_dir / f"forward_dynamics_panels_{seq:04d}.png"
+
+    td = (task_description or "").strip()
+    prompt = _build_fd_prompt(td)
+
     try:
-        raw = pipeline._query_vlm(composite, prompt)
+        raw = pipeline._query_vlm(vlm_images, prompt, use_history=False)
     except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] Q9 inline VLM failed: {e}", flush=True)
+        print(f"    [WARN] Q5 inline VLM failed: {e}", flush=True)
+        cv2.imwrite(str(out_img), cv2.cvtColor(gallery, cv2.COLOR_RGB2BGR))
+        _maybe_save_fd_debug(
+            pipeline, seq=seq, ref_rgb=ref_rgb, query_rgb=query_rgb,
+            gt_rgb=renders[correct_name], correct_label=correct_label, correct_name=correct_name,
+            panel_w=panel_w, panel_h=panel_h,
+        )
         return
 
     pred = _parse_mcq_abcd(raw) or "?"
     ok = pred == correct_label
+    try:
+        from benchmark.pipeline.questions.qa_overlay import stamp_qa
+        _fd_ann = stamp_qa(
+            gallery, "Which panel matches arrow direction?",
+            correct_label + f"({correct_name})", pred, ok=ok,
+        )
+        cv2.imwrite(str(out_img), cv2.cvtColor(_fd_ann, cv2.COLOR_RGB2BGR))
+    except Exception:
+        cv2.imwrite(str(out_img), cv2.cvtColor(gallery, cv2.COLOR_RGB2BGR))
+    _maybe_save_fd_debug(
+        pipeline, seq=seq, ref_rgb=ref_rgb, query_rgb=query_rgb,
+        gt_rgb=renders[correct_name], correct_label=correct_label, correct_name=correct_name,
+        panel_w=panel_w, panel_h=panel_h, pred=pred, ok=ok,
+    )
     entry: Dict[str, Any] = {
         "question_type": "forward_dynamics",
         "emit_index": int(seq),
@@ -1256,7 +1559,278 @@ def run_inline_forward_dynamics(
     }
     pipeline.question_history.append(entry)
     print(
-        f"    [INFO] Q9 inline: motion={correct_name}, VLM={pred} GT={correct_label} -> {'ok' if ok else 'mismatch'}",
+        f"    [INFO] Q5 inline: motion={correct_name}, VLM={pred} GT={correct_label} -> {'ok' if ok else 'mismatch'}",
+        flush=True,
+    )
+
+
+def _run_batched_five_env(
+    pipeline: Any,
+    rng: np.random.Generator,
+    task_description: Optional[str],
+    *,
+    delta_m: float = 0.15,
+    settle_steps: int = 5,
+    wait_steps: int = 0,
+    panel_h: int = 240,
+    panel_w: int = 360,
+) -> None:
+    """5-env batched Q5: env0=hold, envs 1-4=cardinal directions.
+
+    If fewer than 4 panels are informative after round 1, broadcast env0 and
+    retry with 45°-rotated diagonal directions (round 2).  All captured panels
+    are pooled; the 4 most visually distinct are selected for the MCQ.
+    """
+    from benchmark.pipeline.questions.forward_dynamics.utils import rgb_is_informative as _inf  # noqa: PLC0415
+
+    m = pipeline.manip
+    device = m.sim.device
+    robot = m.robot
+    obj = m.object_prim
+    env_origins = m.scene.env_origins.to(device)
+
+    _flush_rtx_camera_readback(m)
+    if not _inf(pipeline.get_camera_data(env_id=0)["rgb"]):
+        print("    [INFO] Q5-5env: skip (RGB not informative)", flush=True)
+        return
+
+    def _broadcast_and_run(dir_names: List[str], dir_vecs: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        """Broadcast env0 → envs 1-4, run IK in each direction, capture renders."""
+        n_dirs = len(dir_names)
+        q9_ids = torch.tensor(list(range(1, n_dirs + 1)), device=device, dtype=torch.long)
+
+        jp0 = robot.data.joint_pos[0:1].clone()
+        jv0 = robot.data.joint_vel[0:1].clone()
+        robot.write_joint_state_to_sim(jp0.expand(n_dirs, -1), jv0.expand(n_dirs, -1), env_ids=q9_ids)
+        robot.set_joint_position_target(
+            jp0[:, m.robot_entity_cfg.joint_ids].expand(n_dirs, -1),
+            joint_ids=m.robot_entity_cfg.joint_ids, env_ids=q9_ids,
+        )
+        obj_state0 = obj.data.root_state_w[0:1]
+        obj_local = obj_state0[:, :3] - env_origins[0:1]
+        obj_poses = torch.zeros(n_dirs, 7, device=device, dtype=torch.float32)
+        obj_poses[:, :3] = env_origins[q9_ids] + obj_local.expand(n_dirs, -1)
+        obj_poses[:, 3:7] = obj_state0[:, 3:7].expand(n_dirs, -1)
+        obj.write_root_pose_to_sim(obj_poses, env_ids=q9_ids)
+        obj.write_root_com_velocity_to_sim(obj_state0[:, 7:].expand(n_dirs, -1), env_ids=q9_ids)
+        m.scene.write_data_to_sim()
+
+        hold_jp = robot.data.joint_pos[0:1].expand(m.scene.num_envs, -1)
+        from isaaclab.utils.math import subtract_frame_transforms as _sft  # noqa: PLC0415
+        ik_ctrl = m.diff_ik_controller_overlay
+        B = m.scene.num_envs
+        joint_ids = m.robot_entity_cfg.joint_ids
+        body_ids = m.robot_entity_cfg.body_ids
+        ee_jacobi_idx = m.ee_jacobi_idx
+
+        ee_pose_w0 = m.robot.data.body_state_w[0, body_ids[0], 0:7]
+        ee_local_pos = ee_pose_w0[:3] - env_origins[0]
+        ee_goals_pos = (env_origins + ee_local_pos.unsqueeze(0)).clone()
+        ee_goals_quat = ee_pose_w0[3:7].unsqueeze(0).expand(B, -1).clone()
+
+        for env_idx, dn in enumerate(dir_names):
+            q9_env = env_idx + 1
+            q = m.robot.data.root_state_w[q9_env, 3:7].detach().cpu().numpy().astype(np.float64)
+            rm = Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_matrix()
+            d_w = rm @ np.asarray(dir_vecs[dn], dtype=np.float64).reshape(3)
+            n = float(np.linalg.norm(d_w))
+            if n > 1e-9:
+                d_w = d_w / n
+            ee_goals_pos[q9_env] = (
+                env_origins[q9_env]
+                + ee_local_pos
+                + torch.tensor(d_w * float(delta_m), dtype=torch.float32, device=device)
+            )
+
+        q9_mask = torch.zeros(B, dtype=torch.bool, device=device)
+        q9_mask[1:n_dirs + 1] = True
+        hold_arm = hold_jp[:, joint_ids].clone()
+
+        _render_ctx = m.render_off()
+        _render_ctx.__enter__()
+        try:
+            for _ in range(settle_steps):
+                m.apply_actions(hold_jp[:, joint_ids], gripper_open=False)
+            ik_ctrl.reset()
+            for _ in range(80):
+                rs_w = m.robot.data.root_state_w[:, 0:7]
+                es_w = m.robot.data.body_state_w[:, body_ids[0], 0:7]
+                ep_b, eq_b = _sft(rs_w[:, :3], rs_w[:, 3:7], es_w[:, :3], es_w[:, 3:7])
+                gp_b, gq_b = _sft(rs_w[:, :3], rs_w[:, 3:7], ee_goals_pos, ee_goals_quat)
+                ik_ctrl.set_command(torch.cat([gp_b, gq_b], dim=1))
+                jac = m.robot.root_physx_view.get_jacobians()[:, ee_jacobi_idx, :, joint_ids]
+                jp_now = m.robot.data.joint_pos[:, joint_ids]
+                jd = ik_ctrl.compute(ep_b, eq_b, jac, jp_now)
+                delta_j = (jd - jp_now).clamp(-0.02, 0.02)
+                full_jp = jp_now + delta_j
+                full_jp[0] = hold_arm[0]
+                m.apply_actions(full_jp, gripper_open=False)
+            if wait_steps > 0:
+                m.wait(gripper_open=False, steps=wait_steps)
+        finally:
+            _render_ctx.__exit__(None, None, None)
+
+        from benchmark.pipeline.sim_render_sync import sync_after_render_off_block
+
+        sync_after_render_off_block(m, gripper_open=False, fabric_steps=4)
+        motion_env_ids = {dn: env_idx + 1 for env_idx, dn in enumerate(dir_names)}
+        tip_goal_px = _capture_motion_goal_px_map(
+            pipeline, dir_names, motion_env_ids=motion_env_ids, ref_env_id=0,
+        )
+        renders: Dict[str, np.ndarray] = {}
+        for env_idx, dn in enumerate(dir_names):
+            renders[dn] = np.asarray(
+                pipeline.get_camera_data(env_id=env_idx + 1)["rgb"], dtype=np.uint8
+            ).copy()
+
+        # Re-sync clones back to env0 state
+        jp0_now = robot.data.joint_pos[0:1].clone()
+        jv0_now = robot.data.joint_vel[0:1].clone()
+        obj_s0 = obj.data.root_state_w[0:1]
+        obj_local_now = obj_s0[:, :3] - env_origins[0:1]
+        op_now = torch.zeros(n_dirs, 7, device=device, dtype=torch.float32)
+        op_now[:, :3] = env_origins[q9_ids] + obj_local_now.expand(n_dirs, -1)
+        op_now[:, 3:7] = obj_s0[:, 3:7].expand(n_dirs, -1)
+        obj.write_root_pose_to_sim(op_now, env_ids=q9_ids)
+        obj.write_root_com_velocity_to_sim(obj_s0[:, 7:].expand(n_dirs, -1), env_ids=q9_ids)
+        robot.write_joint_state_to_sim(jp0_now.expand(n_dirs, -1), jv0_now.expand(n_dirs, -1), env_ids=q9_ids)
+        m.scene.write_data_to_sim()
+        return renders, tip_goal_px
+
+    post_hook = getattr(m, "_post_apply_actions_hook", None)
+    mid_hook = getattr(m, "_mid_move_to_ik_hook", None)
+    if hasattr(m, "clear_post_apply_actions_hook"):
+        m.clear_post_apply_actions_hook()
+    if hasattr(m, "clear_mid_move_to_ik_hook"):
+        m.clear_mid_move_to_ik_hook()
+
+    tip_goal_px: Dict[str, np.ndarray] = {}
+    try:
+        renders, tip_goal_px = _broadcast_and_run(DIR_NAMES, DIR_BASE_VEC)
+        print(f"    [Q5-5env] round-1 captured {len(renders)} cardinal dirs", flush=True)
+
+        informative_count = sum(1 for v in renders.values() if _inf(v))
+        if informative_count < 4:
+            print(f"    [Q5-5env] only {informative_count}/4 informative, retrying with 45° diagonals", flush=True)
+            renders2, tip_goal_px2 = _broadcast_and_run(DIR_NAMES_DIAG, DIR_BASE_VEC_DIAG)
+            renders.update(renders2)
+            tip_goal_px.update(tip_goal_px2)
+            print(f"    [Q5-5env] round-2 added {len(renders2)} diagonal dirs (pool={len(renders)})", flush=True)
+    finally:
+        if post_hook is not None and hasattr(m, "set_post_apply_actions_hook"):
+            m.set_post_apply_actions_hook(post_hook, reset_index=True)
+        if mid_hook is not None and hasattr(m, "set_mid_move_to_ik_hook"):
+            m.set_mid_move_to_ik_hook(mid_hook)
+
+    if len(renders) < 2:
+        print("    [Q5-5env] too few panels, skipping VLM", flush=True)
+        return
+
+    # Pick correct direction (cardinal first, diagonal if not available)
+    correct_name = DIR_NAMES[int(rng.integers(0, len(DIR_NAMES)))]
+    if correct_name not in renders:
+        correct_name = next(iter(renders))
+
+    def _thumb(rgb: np.ndarray) -> np.ndarray:
+        return cv2.resize(np.asarray(rgb, dtype=np.float32), (160, 120))
+
+    thumbs = {d: _thumb(v) for d, v in renders.items()}
+
+    # Greedy select 4 most visually distinct, GT always kept
+    TARGET = 4
+    selected: List[str] = [correct_name]
+    candidates = [d for d in renders if d != correct_name]
+    while len(selected) < TARGET and candidates:
+        best = max(candidates, key=lambda d: min(
+            float(np.mean(np.abs(thumbs[d] - thumbs[s]))) for s in selected))
+        selected.append(best)
+        candidates.remove(best)
+
+    n_opts = len(selected)
+    if n_opts < 2:
+        print("    [Q5-5env] fewer than 2 distinct panels, skipping VLM", flush=True)
+        return
+
+    ref_rgb, anchor_px, tip_world = _capture_env0_arrow_frame(pipeline)
+    seq = int(getattr(pipeline, "_fd_emit_seq", 0))
+    setattr(pipeline, "_fd_emit_seq", seq + 1)
+    query_rgb = _draw_motion_arrow_on_rgb(
+        pipeline, ref_rgb, correct_name,
+        dir_vec=DIR_BASE_VEC.get(correct_name, DIR_BASE_VEC_DIAG.get(correct_name)),
+        anchor_px=anchor_px, tip_world=tip_world,
+        motion_delta_m=delta_m, goal_px=tip_goal_px.get(correct_name),
+    )
+
+    rng.shuffle(sel_arr := np.array(selected))
+    selected_shuffled: List[str] = list(sel_arr)
+    option_panels: List[np.ndarray] = []
+    correct_label = "?"
+    for i, dn in enumerate(selected_shuffled):
+        sm = _letterbox_resize_rgb(renders[dn], panel_w, panel_h)
+        letter = _PANEL_LETTERS[i]
+        _draw_panel_letter(sm, letter)
+        if dn == correct_name:
+            correct_label = letter
+        option_panels.append(sm)
+
+    gallery = _compose_fd_gallery(query_rgb, option_panels, panel_w=panel_w, panel_h=panel_h)
+    vlm_images = [query_rgb] + option_panels
+
+    out_img = pipeline.output_dir / f"forward_dynamics_panels_{seq:04d}.png"
+
+    td = (task_description or "").strip()
+    prompt = _build_fd_prompt(td, n_options=n_opts)
+
+    try:
+        raw = pipeline._query_vlm(vlm_images, prompt, use_history=False)  # noqa: SLF001
+    except Exception as e:  # noqa: BLE001
+        print(f"    [WARN] Q5-5env VLM failed: {e}", flush=True)
+        cv2.imwrite(str(out_img), cv2.cvtColor(gallery, cv2.COLOR_RGB2BGR))
+        _maybe_save_fd_debug(
+            pipeline, seq=seq, ref_rgb=ref_rgb, query_rgb=query_rgb,
+            gt_rgb=renders[correct_name], correct_label=correct_label, correct_name=correct_name,
+            panel_w=panel_w, panel_h=panel_h,
+        )
+        return
+
+    pred = _parse_mcq_abcd(raw) or "?"
+    ok = pred == correct_label
+    try:
+        from benchmark.pipeline.questions.qa_overlay import stamp_qa
+        _fd_ann = stamp_qa(
+            gallery, "Which panel matches arrow direction?",
+            correct_label + f"({correct_name})", pred, ok=ok,
+        )
+        cv2.imwrite(str(out_img), cv2.cvtColor(_fd_ann, cv2.COLOR_RGB2BGR))
+    except Exception:
+        cv2.imwrite(str(out_img), cv2.cvtColor(gallery, cv2.COLOR_RGB2BGR))
+    _maybe_save_fd_debug(
+        pipeline, seq=seq, ref_rgb=ref_rgb, query_rgb=query_rgb,
+        gt_rgb=renders[correct_name], correct_label=correct_label, correct_name=correct_name,
+        panel_w=panel_w, panel_h=panel_h, pred=pred, ok=ok,
+    )
+
+    entry: Dict[str, Any] = {
+        "question_type": "forward_dynamics",
+        "emit_index": int(seq),
+        "floating": True,
+        "batched": True,
+        "five_env_mode": True,
+        "task_description": td or None,
+        "correct_motion": correct_name,
+        "correct_option": correct_label,
+        "pred_option": pred,
+        "vlm_matches_gt": ok,
+        "delta_m": float(delta_m),
+        "n_dirs_captured": len(renders),
+        "n_options": int(n_opts),
+        "kept_directions": selected_shuffled,
+        "raw_response": raw,
+        "timestamp": time.time(),
+    }
+    pipeline.question_history.append(entry)
+    print(
+        f"    [INFO] Q5-5env: motion={correct_name} opts={n_opts} VLM={pred} GT={correct_label} -> {'ok' if ok else 'mismatch'}",
         flush=True,
     )
 
@@ -1266,255 +1840,23 @@ def run_batched_forward_dynamics(
     rng: Optional[np.random.Generator] = None,
     task_description: Optional[str] = None,
     *,
-    delta_m: float = 0.06,
-    settle_steps: int = 20,
-    wait_steps: int = 10,
+    delta_m: float = 0.15,
+    settle_steps: int = 5,
+    wait_steps: int = 0,
     panel_h: int = 240,
     panel_w: int = 360,
 ) -> None:
-    """5-env batched Q9: env 0 holds, envs 1-4 each run one direction via CuRobo + capture.
+    """5-env batched Q5: env 0 holds, envs 1-4 each run one cardinal direction.
 
-    Broadcast env 0 state → envs 1-4 via direct tensor writes (no reset_to).
-    Settle physics to establish contact forces, then run CuRobo trajectories in parallel.
+    If fewer than 4 panels are informative, retries with diagonal directions.
     """
     rng = rng or np.random.default_rng()
     m = pipeline.manip
-    if m is None or m.scene.num_envs < 5:
-        print("    [INFO] Q9 batched: skip (need num_envs>=5)", flush=True)
+    if m is None or m.scene.num_envs != 5:
+        print(f"    [INFO] Q5 batched: skip (need num_envs 5, got {getattr(m and m.scene, 'num_envs', None)})", flush=True)
         return
 
-    _flush_rtx_camera_readback(m)
-    if not _rgb_is_informative(pipeline.get_camera_data(env_id=0)["rgb"]):
-        print("    [INFO] Q9 batched: skip (RGB not informative)", flush=True)
-        return
+    _run_batched_five_env(pipeline, rng, task_description,
+                          delta_m=delta_m, settle_steps=settle_steps,
+                          wait_steps=wait_steps, panel_h=panel_h, panel_w=panel_w)
 
-    device = m.sim.device
-    q9_env_ids = torch.tensor([1, 2, 3, 4], device=device, dtype=torch.long)
-
-    # --- Broadcast env 0 state → envs 1-4 ---
-    robot = m.robot
-    obj = m.object_prim
-
-    # Robot: full joint state (all joints including gripper)
-    jp0_full = robot.data.joint_pos[0:1].clone()   # [1, all_J]
-    jv0_full = robot.data.joint_vel[0:1].clone()   # [1, all_J]
-    jp_broadcast = jp0_full.expand(4, -1)
-    jv_broadcast = jv0_full.expand(4, -1)
-    robot.write_joint_state_to_sim(jp_broadcast, jv_broadcast, env_ids=q9_env_ids)
-    robot.set_joint_position_target(
-        jp0_full[:, m.robot_entity_cfg.joint_ids].expand(4, -1),
-        joint_ids=m.robot_entity_cfg.joint_ids,
-        env_ids=q9_env_ids,
-    )
-
-    # Object: convert env 0 world pose → env-local pose, then re-express in each q9 env's world frame
-    env_origins = m.scene.env_origins.to(device)  # [B, 3]
-    obj_state0 = obj.data.root_state_w[0:1]        # [1, 13] world frame
-    obj_local_pos = obj_state0[:, :3] - env_origins[0:1]  # [1, 3] offset from env 0 origin
-    obj_quat = obj_state0[:, 3:7]                  # [1, 4]
-    obj_vel  = obj_state0[:, 7:]                   # [1, 6]
-    # Build per-q9-env world poses
-    q9_obj_poses = torch.zeros(4, 7, device=device, dtype=torch.float32)
-    q9_obj_poses[:, :3] = env_origins[q9_env_ids] + obj_local_pos.expand(4, -1)
-    q9_obj_poses[:, 3:7] = obj_quat.expand(4, -1)
-    obj.write_root_pose_to_sim(q9_obj_poses, env_ids=q9_env_ids)
-    obj.write_root_com_velocity_to_sim(obj_vel.expand(4, -1), env_ids=q9_env_ids)
-    m.scene.write_data_to_sim()
-
-    # Hold joint positions for env 0 throughout Q9
-    hold_jp_full = robot.data.joint_pos[0:1].expand(m.scene.num_envs, -1)  # [5, all_joints]
-
-    # Settle: let PhysX establish contact forces in cloned envs
-    print(f"    [Q9 batched] settling {settle_steps} steps...", flush=True)
-    for _ in range(settle_steps):
-        m.apply_actions(hold_jp_full[:, m.robot_entity_cfg.joint_ids], gripper_open=False)
-
-    # --- Reference frame for arrow drawing ---
-    ref_rgb = np.asarray(pipeline.get_camera_data(env_id=0)["rgb"], dtype=np.uint8).copy()
-    ee_orig_p_raw, ee_orig_q_raw = pipeline.get_ee_pose()
-    ee_orig_p = np.asarray(ee_orig_p_raw, dtype=np.float64).reshape(3)
-
-    # --- Save/restore hooks ---
-    post_hook = getattr(m, "_post_apply_actions_hook", None)
-    mid_hook  = getattr(m, "_mid_move_to_ik_hook", None)
-    if hasattr(m, "clear_post_apply_actions_hook"):
-        m.clear_post_apply_actions_hook()
-    if hasattr(m, "clear_mid_move_to_ik_hook"):
-        m.clear_mid_move_to_ik_hook()
-
-    # Pre-compute current EE pose (world frame) for goal construction
-    from isaaclab.utils.math import subtract_frame_transforms as _sft  # noqa: PLC0415
-    ik_ctrl = m.diff_ik_controller_overlay
-    B = m.scene.num_envs
-    joint_ids = m.robot_entity_cfg.joint_ids
-    body_ids = m.robot_entity_cfg.body_ids
-    ee_jacobi_idx = m.ee_jacobi_idx
-
-    ee_pose_w0 = m.robot.data.body_state_w[0, body_ids[0], 0:7]  # [7] env 0 world EE pose
-    ee_pos_w0  = ee_pose_w0[:3].clone()     # world-frame EE pos for env 0
-    ee_quat_w0 = ee_pose_w0[3:7].clone()   # world-frame EE quat (same across envs)
-
-    # EE position relative to env 0's world origin (same local position for all cloned envs)
-    env_origins_dev = m.scene.env_origins.to(device)  # [B, 3]
-    ee_local_pos = ee_pos_w0 - env_origins_dev[0]     # [3] env-local EE position
-
-    # Per-env hold goals: each env's EE is at (env_origins[env_id] + ee_local_pos)
-    ee_goals_world_pos  = (env_origins_dev + ee_local_pos.unsqueeze(0)).clone()  # [B, 3]
-    ee_goals_world_quat = ee_quat_w0.unsqueeze(0).expand(B, -1).clone()          # [B, 4]
-
-    ik_steps = 100
-    max_delta_rad = 0.005  # clamp per step to prevent velocity impulse
-
-    renders: Dict[str, np.ndarray] = {}
-    try:
-        for env_idx, dir_name in enumerate(DIR_NAMES):
-            q9_env = env_idx + 1  # env 1-4
-
-            d_w = _base_xy_to_world(pipeline, DIR_BASE_VEC[dir_name])
-            # Target EE world position for env q9_env:
-            # = env q9_env's world origin + (env-local EE pos + delta)
-            tgt_p_w = (env_origins_dev[q9_env] + ee_local_pos
-                       + torch.tensor(d_w * float(delta_m), dtype=torch.float32, device=device)
-                       )  # [3] world-frame EE target for env q9_env
-
-            # Set per-env goal: only env q9_env gets a new target
-            ee_goals_world_pos_t = ee_goals_world_pos.clone()
-            ee_goals_world_pos_t[q9_env] = tgt_p_w
-
-            # Run clamped DiffIK to move env q9_env toward target; others hold
-            hold_arm = hold_jp_full[:, joint_ids].clone()  # [B, J]
-            ik_ctrl.reset()
-            for step_i in range(ik_steps):
-                # Recompute robot-base–relative goal each step (accounts for robot root offset)
-                root_state_w = m.robot.data.root_state_w[:, 0:7]  # [B, 7]
-                ee_state_w   = m.robot.data.body_state_w[:, body_ids[0], 0:7]  # [B, 7]
-                ee_pos_b, ee_quat_b = _sft(
-                    root_state_w[:, :3], root_state_w[:, 3:7],
-                    ee_state_w[:, :3],  ee_state_w[:, 3:7],
-                )
-                # Re-express world-frame goal in robot-base frame
-                goal_pos_b, goal_quat_b = _sft(
-                    root_state_w[:, :3], root_state_w[:, 3:7],
-                    ee_goals_world_pos_t, ee_goals_world_quat,
-                )
-                ee_goals = torch.cat([goal_pos_b, goal_quat_b], dim=1)  # [B, 7]
-                ik_ctrl.set_command(ee_goals)
-
-                jacobian = m.robot.root_physx_view.get_jacobians()[
-                    :, ee_jacobi_idx, :, joint_ids
-                ]
-                joint_pos = m.robot.data.joint_pos[:, joint_ids]
-                joint_des = ik_ctrl.compute(ee_pos_b, ee_quat_b, jacobian, joint_pos)  # [B, J]
-
-                # Clamp delta for env q9_env to prevent impulse; other envs hold
-                delta = joint_des - joint_pos
-                delta[q9_env] = delta[q9_env].clamp(-max_delta_rad, max_delta_rad)
-                full_jp = joint_pos + delta
-                for ei in range(B):
-                    if ei != q9_env:
-                        full_jp[ei] = hold_arm[ei]
-                m.apply_actions(full_jp, gripper_open=False)
-
-            print(f"    [Q9 batched] {dir_name}: done {ik_steps} IK steps", flush=True)
-
-            if wait_steps > 0:
-                m.wait(gripper_open=False, steps=wait_steps)
-
-            _flush_rtx_camera_readback(m)
-            renders[dir_name] = np.asarray(
-                pipeline.get_camera_data(env_id=q9_env)["rgb"], dtype=np.uint8
-            ).copy()
-            print(f"    [Q9 batched] captured {dir_name} (env {q9_env})", flush=True)
-
-            # Reset this env back to cloned state (env-offset-corrected object pose)
-            reset_env_id = torch.tensor([q9_env], device=device, dtype=torch.long)
-            obj_reset_pose = q9_obj_poses[env_idx:env_idx+1]  # [1, 7] correct world pose for this env
-            obj.write_root_pose_to_sim(obj_reset_pose, env_ids=reset_env_id)
-            obj.write_root_com_velocity_to_sim(torch.zeros(1, 6, device=device), env_ids=reset_env_id)
-            robot.write_joint_state_to_sim(jp0_full, jv0_full, env_ids=reset_env_id)
-            m.scene.write_data_to_sim()
-
-    finally:
-        if post_hook is not None and hasattr(m, "set_post_apply_actions_hook"):
-            m.set_post_apply_actions_hook(post_hook, reset_index=True)
-        if mid_hook is not None and hasattr(m, "set_mid_move_to_ik_hook"):
-            m.set_mid_move_to_ik_hook(mid_hook)
-
-    if len(renders) < 4:
-        print(f"    [Q9 batched] only {len(renders)}/4 dirs captured, skipping VLM", flush=True)
-        return
-
-    # --- Build composite + VLM query (same as inline) ---
-    correct_di   = int(rng.integers(0, 4))
-    correct_name = DIR_NAMES[correct_di]
-    seq          = int(getattr(pipeline, "_fd_emit_seq", 0))
-    setattr(pipeline, "_fd_emit_seq", seq + 1)
-    query_rgb    = _draw_motion_arrow_on_rgb(pipeline, ref_rgb, correct_name)
-
-    order = rng.permutation(4)
-    letters = ["A", "B", "C", "D"]
-    row_panels: List[np.ndarray] = []
-    correct_label = "?"
-    for p in range(4):
-        di    = int(order[p])
-        dname = DIR_NAMES[di]
-        sm    = _letterbox_resize_rgb(renders[dname], panel_w, panel_h)
-        lab   = letters[p]
-        if di == correct_di:
-            correct_label = lab
-        cv2.putText(sm, f"Panel {lab}", (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 100), 2)
-        row_panels.append(sm)
-    bottom    = np.hstack(row_panels)
-    tw        = bottom.shape[1]
-    th_top    = max(int(panel_h * 1.2), 160)
-    composite = np.vstack([_letterbox_resize_rgb(query_rgb, tw, th_top), bottom])
-
-    out_img = pipeline.output_dir / f"forward_dynamics_panels_{seq:04d}.png"
-    try:
-        cv2.imwrite(str(out_img), cv2.cvtColor(composite, cv2.COLOR_RGB2BGR))
-    except Exception:
-        pass
-
-    td     = (task_description or "").strip()
-    lead   = f"**Pick-and-place instruction:** {td}\n\n" if td else ""
-    prompt = (
-        lead
-        + "**Forward dynamics:** From one grasped state, imagine a small **horizontal** "
-        "end-effector motion in the robot base XY plane.\n"
-        "The **top** image is the current view with a **yellow arrow**: it shows the direction "
-        "the gripper will move **next** (forward = +base X, backward = −base X, left = +base Y, "
-        "right = −base Y).\n"
-        "The **bottom** row has four images **A–D** (left to right). Each column corresponds to "
-        "**one** of the four axis-aligned moves from the **same** initial grasped state.\n\n"
-        "Which panel (A, B, C, or D) matches the view **after** moving in the arrow direction?\n"
-        "Reply with a single letter after the word Answer:\n\nAnswer:"
-    )
-
-    try:
-        raw = pipeline._query_vlm(composite, prompt)
-    except Exception as e:
-        print(f"    [WARN] Q9 batched VLM failed: {e}", flush=True)
-        return
-
-    pred = _parse_mcq_abcd(raw) or "?"
-    ok   = pred == correct_label
-    entry: Dict[str, Any] = {
-        "question_type": "forward_dynamics",
-        "emit_index": int(seq),
-        "floating": True,
-        "batched": True,
-        "task_description": td or None,
-        "ground_truth_note": "panel matching EE motion direction indicated by arrow on top frame",
-        "correct_motion": correct_name,
-        "correct_option": correct_label,
-        "pred_option": pred,
-        "vlm_matches_gt": ok,
-        "delta_m": float(delta_m),
-        "raw_response": raw,
-        "timestamp": time.time(),
-    }
-    pipeline.question_history.append(entry)
-    print(
-        f"    [INFO] Q9 batched: motion={correct_name}, VLM={pred} GT={correct_label} -> {'ok' if ok else 'mismatch'}",
-        flush=True,
-    )

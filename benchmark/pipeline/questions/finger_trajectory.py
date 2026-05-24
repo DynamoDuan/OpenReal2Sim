@@ -28,20 +28,24 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # Default paths
 # ---------------------------------------------------------------------------
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_BENCHMARK_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _BENCHMARK_ROOT.parent
 _THIRD_PARTY = _REPO_ROOT / "third_party"
 
 DEFAULT_WILOR_DIR = str(_THIRD_PARTY / "WiLoR")
 
-EXTRACTOR_SCRIPT = str(Path(__file__).parent / "scripts" / "extract_finger_trajectory.py")
+EXTRACTOR_SCRIPT = str(_BENCHMARK_ROOT / "scripts" / "extract_finger_trajectory.py")
 
-# Trajectory drawing colors (BGR)
-_TRAJ_COLORS_BGR = [
-    (0, 220, 0),     # A – green  (GT candidate)
-    (0, 100, 255),   # B – orange
-    (220, 0, 220),   # C – magenta
-    (255, 180, 0),   # D – cyan-blue
+# Fixed slot colors (BGR) — distinguish trajectories by color, not A/B/C/D labels
+TRAJ_COLORS_BGR = [
+    (0, 220, 0),     # green
+    (0, 100, 255),   # orange
+    (220, 0, 220),   # magenta
+    (255, 180, 0),   # cyan
 ]
+TRAJ_COLOR_NAMES = ["green", "orange", "magenta", "cyan"]
+
+_TRAJ_COLORS_BGR = TRAJ_COLORS_BGR  # backward compat
 _LABEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -66,29 +70,31 @@ def _clip_traj(pts: np.ndarray, W: int, H: int, margin: int = 20) -> np.ndarray:
     return pts
 
 
+def _shift_pixels(W: int, H: int, rng: np.random.Generator, frac_lo: float, frac_hi: float) -> float:
+    """Random shift length as a fraction of the shorter image side."""
+    return float(rng.uniform(frac_lo, frac_hi) * min(W, H))
+
+
 def _make_reversed(gt: np.ndarray, W: int, H: int, rng: np.random.Generator) -> np.ndarray:
     """
     Reverse the GT trajectory (opposite motion direction).
-    Displaced to a nearby but distinct region so it doesn't overlap GT.
+    Offset perpendicular by ~25–40% of image height so it does not overlap GT.
     """
     reversed_traj = gt[::-1].copy()
-    # Small perpendicular nudge so it doesn't sit on top of GT
     direction = gt[-1] - gt[0]
     length = np.linalg.norm(direction)
     if length > 1e-3:
         perp = np.array([-direction[1], direction[0]]) / length
-        nudge = rng.uniform(60, 120) * rng.choice([-1, 1])
+        nudge = _shift_pixels(W, H, rng, 0.25, 0.40) * rng.choice([-1, 1])
         reversed_traj = reversed_traj + perp * nudge
     return _clip_traj(reversed_traj, W, H)
 
 
 def _make_far_shifted(gt: np.ndarray, W: int, H: int, rng: np.random.Generator) -> np.ndarray:
     """
-    Move GT to a clearly different region of the image (opposite quadrant).
-    Shift magnitude: 30-50% of image dimension, away from GT centroid.
+    Translate GT to a distant image region (~50–70% of short side), away from centroid.
     """
     centroid = gt.mean(axis=0)
-    # Direction from centroid toward image center, then flip
     img_center = np.array([W / 2, H / 2])
     away = centroid - img_center
     away_len = np.linalg.norm(away)
@@ -96,16 +102,14 @@ def _make_far_shifted(gt: np.ndarray, W: int, H: int, rng: np.random.Generator) 
         away = np.array([1.0, 0.0])
     else:
         away /= away_len
-    # Push far in the opposite direction (toward and past the other side)
-    mag = rng.uniform(0.30, 0.50) * min(W, H)
+    mag = _shift_pixels(W, H, rng, 0.50, 0.70)
     shifted = gt + away * mag * rng.choice([-1, 1])
     return _clip_traj(shifted, W, H)
 
 
 def _make_perpendicular(gt: np.ndarray, W: int, H: int, rng: np.random.Generator) -> np.ndarray:
     """
-    Build a new trajectory that runs roughly perpendicular to GT,
-    anchored near GT's midpoint. Clearly different direction.
+    Perpendicular path, shifted to a parallel lane ~30–45% of short side from GT.
     """
     n = len(gt)
     centroid = gt.mean(axis=0)
@@ -114,16 +118,33 @@ def _make_perpendicular(gt: np.ndarray, W: int, H: int, rng: np.random.Generator
     if length < 1e-3:
         return _make_far_shifted(gt, W, H, rng)
 
-    # Perpendicular unit vector
     perp = np.array([-direction[1], direction[0]]) / length
-    # Build a trajectory of same length along the perpendicular axis
+    lane = _shift_pixels(W, H, rng, 0.30, 0.45) * rng.choice([-1, 1])
     extent = rng.uniform(0.8, 1.2) * length
     t = np.linspace(-extent / 2, extent / 2, n)
-    # Slight curve via a small sine bulge along the original direction
-    bulge = rng.uniform(0.05, 0.20) * length * np.sin(np.linspace(0, np.pi, n))
+    bulge = rng.uniform(0.05, 0.15) * length * np.sin(np.linspace(0, np.pi, n))
     unit_dir = direction / length
-    new_traj = centroid + np.outer(t, perp) + np.outer(bulge, unit_dir)
+    anchor = centroid + perp * lane
+    new_traj = anchor + np.outer(t, perp) + np.outer(bulge, unit_dir)
     return _clip_traj(_smooth_trajectory(new_traj), W, H)
+
+
+def build_shuffled_trajectory_mcq(
+    first_frame_bgr: np.ndarray,
+    gt_traj: np.ndarray,
+    img_size_wh: Tuple[int, int],
+    rng: np.random.Generator,
+    num_distractors: int = 3,
+) -> Tuple[np.ndarray, str, List[np.ndarray]]:
+    """Return (annotated_bgr, ground_truth_color, shuffled_trajectories)."""
+    distractors = generate_distractors(gt_traj, img_size_wh, rng, n_distractors=num_distractors)
+    all_trajs = [gt_traj] + distractors
+    order = rng.permutation(len(all_trajs))
+    shuffled = [all_trajs[i] for i in order]
+    gt_position = int(np.where(order == 0)[0][0])
+    gt_color = TRAJ_COLOR_NAMES[gt_position]
+    annotated = annotate_trajectories(first_frame_bgr, shuffled)
+    return annotated, gt_color, shuffled
 
 
 def generate_distractors(
@@ -134,9 +155,9 @@ def generate_distractors(
 ) -> List[np.ndarray]:
     """
     Generate n_distractors trajectories that are clearly distinguishable from GT:
-      D1 – Reversed: same shape, opposite direction, slight perpendicular nudge
-      D2 – Far-shifted: GT moved to a clearly different image region (other quadrant)
-      D3 – Perpendicular: different direction entirely, anchored near GT midpoint
+      D1 – Reversed: opposite direction, large perpendicular lane offset
+      D2 – Far-shifted: whole path translated far across the image
+      D3 – Perpendicular: different direction in a distant parallel lane
     """
     W, H = img_size
     makers = [_make_reversed, _make_far_shifted, _make_perpendicular]
@@ -155,48 +176,35 @@ def _draw_trajectory(
     img: np.ndarray,
     pts: np.ndarray,
     color_bgr: Tuple[int, int, int],
-    label: str,
-    thickness: int = 5,
-    dot_radius: int = 10,
+    thickness: int = 4,
+    dot_radius: int = 8,
 ) -> np.ndarray:
-    """Draw a polyline + arrow at end + start dot + bold label."""
+    """Draw a polyline + direction arrow + start dot (color only, no text label)."""
     img = img.copy()
     ipts = pts.astype(np.int32)
 
-    # Main polyline
     for i in range(len(ipts) - 1):
         cv2.line(img, tuple(ipts[i]), tuple(ipts[i + 1]), color_bgr, thickness, cv2.LINE_AA)
 
-    # Arrow at the end to show direction
     if len(ipts) >= 2:
         cv2.arrowedLine(
             img, tuple(ipts[-2]), tuple(ipts[-1]),
-            color_bgr, thickness + 1, cv2.LINE_AA, tipLength=0.4,
+            color_bgr, thickness + 1, cv2.LINE_AA, tipLength=0.35,
         )
 
-    # Start dot (white halo + colored fill)
-    cv2.circle(img, tuple(ipts[0]), dot_radius + 3, (255, 255, 255), -1)
+    cv2.circle(img, tuple(ipts[0]), dot_radius + 2, (255, 255, 255), -1)
     cv2.circle(img, tuple(ipts[0]), dot_radius, color_bgr, -1)
-
-    # Label: place near midpoint of trajectory for clarity
-    mid_idx = len(ipts) // 2
-    lx = int(np.clip(ipts[mid_idx][0] + 12, 5, img.shape[1] - 40))
-    ly = int(np.clip(ipts[mid_idx][1] - 12, 25, img.shape[0] - 5))
-    # Bold black outline then colored text
-    cv2.putText(img, label, (lx, ly), _LABEL_FONT, 1.8, (0, 0, 0), 8, cv2.LINE_AA)
-    cv2.putText(img, label, (lx, ly), _LABEL_FONT, 1.8, color_bgr, 3, cv2.LINE_AA)
     return img
 
 
 def annotate_trajectories(
     first_frame_bgr: np.ndarray,
     trajectories: List[np.ndarray],
-    labels: List[str],
 ) -> np.ndarray:
-    """Draw all trajectories onto the first frame. Returns annotated BGR image."""
+    """Draw trajectories in fixed slot colors (green / orange / magenta / cyan)."""
     img = first_frame_bgr.copy()
-    for traj, label, color in zip(trajectories, labels, _TRAJ_COLORS_BGR):
-        img = _draw_trajectory(img, traj, color, label)
+    for traj, color in zip(trajectories, TRAJ_COLORS_BGR):
+        img = _draw_trajectory(img, traj, color)
     return img
 
 
@@ -217,6 +225,7 @@ def extract_trajectory_from_video(
     Returns the parsed JSON result dict, or None on failure.
     """
     tmpdir = work_dir or tempfile.mkdtemp(prefix="finger_traj_")
+    os.makedirs(tmpdir, exist_ok=True)
     out_json = os.path.join(tmpdir, "trajectory.json")
     first_frame_out = os.path.join(tmpdir, "first_frame.png")
 
@@ -262,28 +271,26 @@ def build_composite_image(
     n_context: int = 6,
 ) -> np.ndarray:
     """
-    Build a side-by-side composite:
-      LEFT  – annotated first frame (full height, with 4 trajectories)
-      RIGHT – grid of n_context video frames showing the hand in motion
+    Build a vertical composite:
+      TOP    – one row of n_context video frames, left→right in time order
+      BOTTOM – annotated frame with trajectory candidates (A–D)
 
     Returns an RGB image ready to send to the VLM.
     """
     H, W = annotated_bgr.shape[:2]
 
-    # Sample evenly from the tracked frames (they have hands)
+    # Sample evenly from tracked frames; preserve chronological order
     if frame_indices:
         step = max(1, len(frame_indices) // n_context)
         sampled_idx = frame_indices[::step][:n_context]
     else:
-        # Fall back: uniform sampling across whole video
         cap_tmp = cv2.VideoCapture(video_path)
         total = int(cap_tmp.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
         cap_tmp.release()
         sampled_idx = [int(total * i / n_context) for i in range(n_context)]
 
-    # Load frames
     cap = cv2.VideoCapture(video_path)
-    context_frames = []
+    context_frames: List[np.ndarray] = []
     for fi in sampled_idx:
         cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
         ret, f = cap.read()
@@ -294,35 +301,36 @@ def build_composite_image(
     if not context_frames:
         return cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
 
-    # Arrange context frames in a 2-column grid, each cell same height as annotated/n_rows
-    n_cols = 2
-    n_rows = (len(context_frames) + n_cols - 1) // n_cols
-    cell_h = H // n_rows
-    cell_w = int(cell_h * W / H)  # keep aspect ratio
+    n = len(context_frames)
+    top_h = max(72, int(H * 0.36))
+    cell_w = W // n
+    top_cells = []
+    for i, frame in enumerate(context_frames):
+        cell = cv2.resize(frame, (cell_w, top_h))
+        # Step label so temporal order is obvious (1 → n, left to right)
+        label = f"t{i + 1}"
+        cv2.putText(
+            cell, label, (8, top_h - 10), _LABEL_FONT, 0.7, (0, 0, 0), 3, cv2.LINE_AA,
+        )
+        cv2.putText(
+            cell, label, (8, top_h - 10), _LABEL_FONT, 0.7, (255, 255, 255), 1, cv2.LINE_AA,
+        )
+        if i < n - 1:
+            cv2.arrowedLine(
+                cell, (cell_w - 28, top_h // 2), (cell_w - 8, top_h // 2),
+                (255, 255, 255), 2, cv2.LINE_AA, tipLength=0.5,
+            )
+        top_cells.append(cell)
 
-    grid_rows = []
-    for r in range(n_rows):
-        row_cells = []
-        for c in range(n_cols):
-            idx = r * n_cols + c
-            if idx < len(context_frames):
-                cell = cv2.resize(context_frames[idx], (cell_w, cell_h))
-            else:
-                cell = np.zeros((cell_h, cell_w, 3), dtype=np.uint8)
-            row_cells.append(cell)
-        grid_rows.append(np.hstack(row_cells))
+    top_row = np.hstack(top_cells)
+    if top_row.shape[1] < W:
+        pad = np.zeros((top_h, W - top_row.shape[1], 3), dtype=np.uint8)
+        top_row = np.hstack([top_row, pad])
+    elif top_row.shape[1] > W:
+        top_row = top_row[:, :W]
 
-    # Pad grid to exactly H
-    grid = np.vstack(grid_rows)
-    if grid.shape[0] < H:
-        pad = np.zeros((H - grid.shape[0], grid.shape[1], 3), dtype=np.uint8)
-        grid = np.vstack([grid, pad])
-    elif grid.shape[0] > H:
-        grid = grid[:H]
-
-    # Add a thin white separator
-    sep = np.full((H, 4, 3), 200, dtype=np.uint8)
-    composite_bgr = np.hstack([annotated_bgr, sep, grid])
+    sep = np.full((4, W, 3), 200, dtype=np.uint8)
+    composite_bgr = np.vstack([top_row, sep, annotated_bgr])
     return cv2.cvtColor(composite_bgr, cv2.COLOR_BGR2RGB)
 
 
@@ -330,20 +338,36 @@ def build_composite_image(
 # VLM MCQ
 # ---------------------------------------------------------------------------
 
-def _parse_mcq_response(response: str, valid_labels: Sequence[str]) -> Optional[str]:
+def _parse_color_response(response: str, valid_colors: Sequence[str]) -> Optional[str]:
     import re
 
-    valid_set = {lb.upper() for lb in valid_labels}
+    valid = {c.lower() for c in valid_colors}
+    aliases = {
+        "GREEN": "green",
+        "ORANGE": "orange",
+        "MAGENTA": "magenta",
+        "PURPLE": "magenta",
+        "PINK": "magenta",
+        "CYAN": "cyan",
+        "BLUE": "cyan",
+        "LIGHT BLUE": "cyan",
+    }
     text = response.upper()
-    # Look for "answer: X" pattern first
+    for name in valid_colors:
+        if re.search(rf"\b{re.escape(name.upper())}\b", text):
+            return name.lower()
+    for alias, canonical in aliases.items():
+        if alias in text and canonical in valid:
+            return canonical
+    # Legacy: A-D maps to fixed color slots
+    letter_to_color = dict(zip("ABCD", TRAJ_COLOR_NAMES))
     m = re.search(r"ANSWER[:\s]+([A-D])", text)
-    if m and m.group(1) in valid_set:
-        return m.group(1)
-    # Fall back to last standalone letter
-    tokens = re.findall(r"\b([A-D])\b", text)
-    for t in reversed(tokens):
-        if t in valid_set:
-            return t
+    if m and letter_to_color.get(m.group(1), "").lower() in valid:
+        return letter_to_color[m.group(1)].lower()
+    for t in reversed(re.findall(r"\b([A-D])\b", text)):
+        c = letter_to_color.get(t, "").lower()
+        if c in valid:
+            return c
     return None
 
 
@@ -402,20 +426,10 @@ def run_finger_trajectory_question(
     if first_frame_bgr is None:
         return False
 
-    # --- Step 3: generate distractors ---
-    distractors = generate_distractors(gt_traj, img_size_wh, rng, n_distractors=num_distractors)
-
-    # Shuffle GT position among A-D
-    all_trajs = [gt_traj] + distractors
-    order = rng.permutation(len(all_trajs))
-    shuffled_trajs = [all_trajs[i] for i in order]
-    gt_position = int(np.where(order == 0)[0][0])  # which slot holds the GT
-
-    labels = [chr(ord("A") + i) for i in range(len(shuffled_trajs))]
-    gt_label = labels[gt_position]
-
-    # --- Step 4: annotate first frame ---
-    annotated_bgr = annotate_trajectories(first_frame_bgr, shuffled_trajs, labels)
+    # --- Step 3–4: distractors, shuffle color slots, annotate ---
+    annotated_bgr, gt_color, _shuffled_trajs = build_shuffled_trajectory_mcq(
+        first_frame_bgr, gt_traj, img_size_wh, rng, num_distractors=num_distractors,
+    )
 
     # --- Step 5: build composite image (annotated frame + video context frames) ---
     composite_rgb = build_composite_image(
@@ -436,18 +450,17 @@ def run_finger_trajectory_question(
             cv2.cvtColor(composite_rgb, cv2.COLOR_RGB2BGR),
         )
 
-    # --- Step 6: VLM prompt (references both panels of the composite) ---
+    color_list = ", ".join(TRAJ_COLOR_NAMES)
     prompt = (
         "You are looking at a composite image.\n"
-        "LEFT PANEL: The first frame of a manipulation video. "
-        f"Four colored trajectories labeled {', '.join(labels)} are drawn on it. "
-        "Each trajectory is a candidate path for the midpoint between the "
-        "thumb tip and index fingertip of the hand.\n"
-        "RIGHT PANELS: Several frames sampled from the same video, showing how "
-        "the hand actually moved while manipulating the object.\n\n"
-        "Study the hand's motion in the right panels, then decide which trajectory "
-        f"in the left panel — {', '.join(labels)} — matches that observed motion.\n\n"
-        "Answer with a single letter only."
+        "TOP ROW: Frames from the same video in chronological order (t1 → t6, left to right), "
+        "showing how the hand moved while manipulating the object.\n"
+        "BOTTOM PANEL: The first frame with four colored trajectories "
+        f"({color_list}). Each color is a candidate path for the midpoint between the "
+        "thumb tip and index fingertip.\n\n"
+        "Study the hand motion in the top row, then decide which colored trajectory "
+        "in the bottom panel matches that motion.\n\n"
+        f"Answer with a single color name only ({color_list})."
     )
 
     try:
@@ -456,21 +469,21 @@ def run_finger_trajectory_question(
         print(f"    [WARN] finger_traj VLM query failed: {e}")
         return False
 
-    pred_label = _parse_mcq_response(response, labels)
-    correct = pred_label == gt_label
+    pred_color = _parse_color_response(response, TRAJ_COLOR_NAMES)
+    correct = pred_color == gt_color
 
     print(
-        f"    [INFO] finger_traj MCQ: gt={gt_label} pred={pred_label} correct={correct}"
+        f"    [INFO] finger_traj MCQ: gt={gt_color} pred={pred_color} correct={correct}"
     )
 
     entry: Dict[str, Any] = {
         "question_type": "finger_trajectory",
         "floating": True,
         "ground_truth_note": "WiLoR thumb-index midpoint trajectory from video",
-        "question": "Which trajectory (A/B/C/D) correctly traces the thumb-index midpoint?",
-        "labels": labels,
-        "ground_truth_label": gt_label,
-        "predicted_label": pred_label,
+        "question": "Which colored trajectory correctly traces the thumb-index midpoint?",
+        "colors": list(TRAJ_COLOR_NAMES),
+        "ground_truth_color": gt_color,
+        "predicted_color": pred_color,
         "correct": correct,
         "raw_response": response,
         "trajectory_length": len(raw_traj),
@@ -508,13 +521,12 @@ def run_standalone(video_path: str, output_dir: str = "output/finger_traj_test")
     order = rng.permutation(len(all_trajs))
     shuffled = [all_trajs[i] for i in order]
     gt_pos = int(np.where(order == 0)[0][0])
-    labels = [chr(ord("A") + i) for i in range(len(shuffled))]
-    print(f"GT is trajectory {labels[gt_pos]}")
+    print(f"GT is {TRAJ_COLOR_NAMES[gt_pos]} trajectory")
 
     first_frame_path = result.get("_first_frame_bgr_path", "")
     first_frame = cv2.imread(first_frame_path) if os.path.isfile(first_frame_path) else np.zeros((480, 640, 3), dtype=np.uint8)
 
-    annotated_bgr = annotate_trajectories(first_frame, shuffled, labels)
+    annotated_bgr = annotate_trajectories(first_frame, shuffled)
     composite_rgb = build_composite_image(
         annotated_bgr, video_path, result.get("frame_indices", []), n_context=6
     )

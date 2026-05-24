@@ -4,13 +4,73 @@ import json
 import numpy as np
 from enum import Enum
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import os
 import sys
 from typing import List
 file_path = Path(__file__).resolve()
 sys.path.append(str(file_path.parent))
 from .task_cfg import TaskCfg, TaskType, ObjectCfg, CameraInfo, BackgroundCfg, TrajectoryCfg, SuccessMetric, SuccessMetricType, RobotType
+
+
+def _abs_to_relative_texture_path(path_str: str) -> str | None:
+    """If path contains 'textures/', return './textures/<name>' form."""
+    try:
+        parts = PurePosixPath(path_str).parts
+        tex_idx = list(parts).index("textures")
+        return "./" + "/".join(parts[tex_idx:])
+    except (ValueError, IndexError):
+        return None
+
+
+def _fix_usd_texture_paths_inplace(usd_path: Path) -> None:
+    """Rewrite absolute/docker texture paths in a USD to ./textures/<name> relative paths."""
+    try:
+        from pxr import Usd, Sdf
+    except ImportError:
+        return
+    try:
+        stage = Usd.Stage.Open(str(usd_path))
+        if not stage:
+            return
+        changed = False
+        for prim in stage.Traverse():
+            for attr in prim.GetAttributes():
+                tn = attr.GetTypeName()
+                if tn == "asset":
+                    val = attr.Get()
+                    if val and val.path and "textures" in val.path:
+                        rel = _abs_to_relative_texture_path(val.path)
+                        if rel and rel != val.path:
+                            attr.Set(Sdf.AssetPath(rel))
+                            changed = True
+                elif tn == "asset[]":
+                    vals = attr.Get() or []
+                    new_vals = list(vals)
+                    item_changed = False
+                    for i, val in enumerate(vals):
+                        if val and val.path and "textures" in val.path:
+                            rel = _abs_to_relative_texture_path(val.path)
+                            if rel and rel != val.path:
+                                new_vals[i] = Sdf.AssetPath(rel)
+                                item_changed = True
+                    if item_changed:
+                        attr.Set(new_vals)
+                        changed = True
+        if changed:
+            stage.GetRootLayer().Save()
+    except Exception as exc:
+        print(f"[WARN] _fix_usd_texture_paths_inplace failed for {usd_path}: {exc}")
+
+
+def _copy_usd_with_textures(src_usd: Path, dst_usd: Path) -> None:
+    """Copy a USD + its sibling textures/ dir to dst_usd's folder, then fix texture paths."""
+    shutil.copy(str(src_usd), str(dst_usd))
+    src_textures = src_usd.parent / "textures"
+    dst_textures = dst_usd.parent / "textures"
+    if src_textures.is_dir():
+        shutil.copytree(str(src_textures), str(dst_textures), dirs_exist_ok=True)
+    _fix_usd_texture_paths_inplace(dst_usd)
 
 def get_next_id(folder: Path) -> int:
     if not folder.exists():
@@ -35,7 +95,7 @@ def construct_task_config(key, scene_dict: dict, base_folder: Path):
     background_mesh_path = scene_dict["background"]["registered"]
     background_usd_path = scene_dict["background"]["usd"]
     shutil.copy(background_mesh_path, base_folder / "background.glb")
-    shutil.copy(background_usd_path, base_folder / "background.usd")
+    _copy_usd_with_textures(Path(background_usd_path), base_folder / "background.usd")
     background_mesh_path = base_folder / "background.glb"
     background_usd_path = base_folder / "background.usd"
     background_rgb_path = scene_dict["background_image"]
@@ -62,9 +122,7 @@ def construct_task_config(key, scene_dict: dict, base_folder: Path):
         shutil.copy(mesh_path, base_folder / f"object_{object_id}.glb")
         mesh_path = base_folder / f"object_{object_id}.glb"
         usd_path = obj['usd']
-        
-        shutil.copy(usd_path, base_folder / Path(usd_path).name)
-       
+        _copy_usd_with_textures(Path(usd_path), base_folder / Path(usd_path).name)
         cfg_path = Path(usd_path).parent / "config.yaml"
         asset_hash_path = Path(usd_path).parent / ".asset_hash"
         usd_path = base_folder / Path(usd_path).name

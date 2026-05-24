@@ -164,8 +164,10 @@ def thumb_index_midpoint(kpts2d: np.ndarray) -> Tuple[float, float]:
 def sample_video_frames(
     video_path: str,
     num_frames: int = 24,
+    frame_start: int = 0,
+    frame_end: Optional[int] = None,
 ) -> List[Tuple[int, np.ndarray]]:
-    """Uniformly sample up to num_frames (frame_idx, BGR) pairs."""
+    """Uniformly sample up to num_frames (frame_idx, BGR) pairs in [frame_start, frame_end)."""
     cap = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
@@ -180,7 +182,10 @@ def sample_video_frames(
         cap.release()
         return frames
 
-    indices = list(range(total))
+    end = total if frame_end is None else min(frame_end, total)
+    start = max(0, min(frame_start, end - 1))
+    span = max(1, end - start)
+    indices = list(range(start, end))
     if len(indices) > num_frames:
         step = len(indices) / num_frames
         indices = [indices[int(i * step)] for i in range(num_frames)]
@@ -195,6 +200,35 @@ def sample_video_frames(
     return result
 
 
+def find_hand_span_yolo(
+    video_path: str,
+    detector,
+    conf: float = 0.25,
+    max_probe: int = 80,
+) -> Optional[Tuple[int, int]]:
+    """Sparse YOLO scan; return (first_hand_frame, last_hand_frame) or None."""
+    cap = cv2.VideoCapture(video_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total <= 0:
+        cap.release()
+        return None
+    step = max(1, total // max_probe)
+    hand_indices: List[int] = []
+    for fi in range(0, total, step):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        bboxes, _ = detect_hands_yolo(detector, frame, conf=conf)
+        if bboxes:
+            hand_indices.append(fi)
+    cap.release()
+    if not hand_indices:
+        return None
+    pad = max(step * 2, 5)
+    return max(0, hand_indices[0] - pad), min(total, hand_indices[-1] + pad)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", required=True)
@@ -203,6 +237,7 @@ def main():
     parser.add_argument("--num_frames", type=int, default=24)
     parser.add_argument("--first_frame_out", default=None)
     args = parser.parse_args()
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -220,16 +255,18 @@ def main():
         )
         return
 
-    first_fi, first_frame_bgr = frames[0]
-    h, w = first_frame_bgr.shape[:2]
+    h, w = frames[0][1].shape[:2]
 
-    # Quick hand-presence check: scan first 5 frames with YOLO
-    hand_present = False
-    for _, f in frames[:5]:
-        bboxes, _ = detect_hands_yolo(detector, f)
-        if bboxes:
-            hand_present = True
-            break
+    hand_present = any(detect_hands_yolo(detector, f)[0] for _, f in frames)
+    span = None
+    if not hand_present:
+        print("[extract] No hand in uniform sample; probing full video with YOLO...")
+        span = find_hand_span_yolo(args.video, detector)
+        if span is not None:
+            frames = sample_video_frames(
+                args.video, num_frames=args.num_frames, frame_start=span[0], frame_end=span[1],
+            )
+            hand_present = len(frames) > 0 and any(detect_hands_yolo(detector, f)[0] for _, f in frames)
 
     if not hand_present:
         print("[extract] No hand detected in video (YOLO).")
@@ -241,6 +278,7 @@ def main():
 
     print(f"[extract] Running WiLoR on {len(frames)} frames...")
     trajectory, frame_indices = [], []
+    first_fi, first_frame_bgr = frames[0]
     for fi, frame_bgr in frames:
         kpts2d = run_wilor_frame(model, model_cfg, detector, frame_bgr, device)
         if kpts2d is None:
@@ -248,6 +286,16 @@ def main():
         mx, my = thumb_index_midpoint(kpts2d)
         trajectory.append([float(np.clip(mx, 0, w - 1)), float(np.clip(my, 0, h - 1))])
         frame_indices.append(fi)
+        if len(trajectory) == 1:
+            first_fi, first_frame_bgr = fi, frame_bgr
+
+    if len(trajectory) < 3:
+        print(f"[extract] Only {len(trajectory)} trajectory points after WiLoR.")
+        json.dump(
+            {"hand_detected": False, "trajectory": trajectory, "frame_indices": frame_indices, "img_size": [w, h]},
+            open(args.output, "w"),
+        )
+        return
 
     first_frame_path = args.first_frame_out or args.output.replace(".json", "_first_frame.png")
     cv2.imwrite(first_frame_path, first_frame_bgr)
