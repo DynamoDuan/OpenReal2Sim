@@ -158,16 +158,18 @@ def run(
         }
         try:
             from benchmark.sim_env.pddl.generator import PDDLGenerator as _PDDLGen
-            _parsed = _PDDLGen().extract_goal_from_description(task_text_raw)
-            place_dir = _PREDICATE_TO_DIR.get(_parsed["predicate"] if _parsed else "", "") \
-                        or (place_direction or "right").strip().lower()
+
+            _parsed = _PDDLGen().parse_task_description(task_text_raw)
+            place_dir = _PREDICATE_TO_DIR.get(_parsed["predicate"] if _parsed else "", "")
         except Exception:
+            place_dir = ""
+        if not place_dir:
             place_dir = (place_direction or "right").strip().lower()
         if place_dir not in ("left", "right"):
             place_dir = "right"
 
         from benchmark.runner.episode_utils import ensure_place_in_task_description
-        task_text = ensure_place_in_task_description(task_text_raw)
+        task_text = ensure_place_in_task_description(task_text_raw, place_direction=place_dir)
         if task_text != task_text_raw:
             print(f"    [INFO] task_text enriched: '{task_text_raw}' -> '{task_text}'")
         print(f"    [INFO] task_text='{task_text}'  place_dir={place_dir}")
@@ -396,12 +398,13 @@ def run_multi_vlm(
     *,
     vlm_tags: list[str] | None = None,
     check_vlm_health: bool = True,
+    seed_salt: int = 0,
     **run_kwargs,
 ) -> int:
     """
     One Isaac process, one scene bootstrap, multiple VLM server URLs in sequence.
 
-    Each VLM run: env.reset + 20 m Q1 park + fresh pipeline state + ``seed_salt=i``.
+    Each VLM run: env.reset + 20 m Q1 park + fresh pipeline state (same ``seed_salt``).
     Outputs land in separate ``output/{key}_{tag}_{vlm_tag}/`` dirs.
     """
     if not vlm_urls:
@@ -456,7 +459,7 @@ def run_multi_vlm(
             key=key,
             vlm_url=url,
             vlm_tag=tag,
-            seed_salt=i,
+            seed_salt=seed_salt,
             _stack=stack,
             **run_kwargs,
         )

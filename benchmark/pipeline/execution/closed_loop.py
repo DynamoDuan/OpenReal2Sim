@@ -40,6 +40,7 @@ class ClosedLoopConfig:
     release_extra_clearance: float = 0.03
     placement_mode: str = "ee_com_xy_ground"
     place_direction: str = "right"
+    placement_criterion: str = ""  # auto: from_initial | table_side | both
     min_steps_before_release: int = 2
     task_description: str = ""
     # Floating VQA at each settle (not in IK, not PHASE 2 batch)
@@ -54,6 +55,7 @@ class ClosedLoopConfig:
     task_completion_at_settle: bool = True  # Q7 floating at settle (off only if floating_at_settle=False)
     wrist_rotation: bool = False             # ask VLM whether to rotate wrist each step
     wrist_rotation_deg: float = 45.0         # rotation increment per step (degrees)
+    max_ar_before_candidates: int = 8        # settle Q4 before-frame pool size
 
 
 def _rotate_quat_around_approach(quat_wxyz: np.ndarray, delta_deg: float) -> np.ndarray:
@@ -146,109 +148,6 @@ def draw_grid_overlay(
     return annotated
 
 
-def _world_ground_to_pixel(
-    pipeline: Any,
-    world_xy: np.ndarray,
-    ground_z: float,
-) -> Optional[Tuple[float, float]]:
-    """Project a ground-plane world XY point to image (u, v)."""
-    try:
-        pt = np.array(
-            [float(world_xy[0]), float(world_xy[1]), float(ground_z)],
-            dtype=np.float64,
-        )
-        fc = pipeline._world_to_camera(pt)  # noqa: SLF001
-        if fc[2] >= -1e-6:
-            return None
-        fx = pipeline.camera.data.intrinsic_matrices[0, 0, 0].item()
-        fy = pipeline.camera.data.intrinsic_matrices[0, 1, 1].item()
-        cx = pipeline.camera.data.intrinsic_matrices[0, 0, 2].item()
-        cy = pipeline.camera.data.intrinsic_matrices[0, 1, 2].item()
-        u = fx * (fc[0] / (-fc[2])) + cx
-        v = cy - fy * (fc[1] / (-fc[2]))
-        return float(u), float(v)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _current_com_ground_uv(
-    pipeline: Any,
-    obj_initial: Optional[np.ndarray],
-) -> Optional[Tuple[float, float]]:
-    try:
-        obj_com = pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
-        ground_z = float(obj_initial[2]) if obj_initial is not None else float(obj_com[2])
-        return _world_ground_to_pixel(pipeline, obj_com[:2], ground_z)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _draw_com_alignment_overlay(
-    image: np.ndarray,
-    pipeline: Any,
-    obj_initial: Optional[np.ndarray],
-    *,
-    target_uv: Optional[Tuple[float, float]] = None,
-    target_uv_list: Optional[List[Tuple[float, float]]] = None,
-    legend: bool = True,
-) -> np.ndarray:
-    """
-    Mark object COM on the ground plane (green) and target COM pixel(s) (orange).
-    Draw a yellow guide line when a single target is given.
-    """
-    out = image.copy()
-    h, w = out.shape[:2]
-    font = cv2.FONT_HERSHEY_SIMPLEX
-
-    cur_uv = _current_com_ground_uv(pipeline, obj_initial)
-    if cur_uv is not None:
-        cu, cv = int(round(cur_uv[0])), int(round(cur_uv[1]))
-        cu = int(np.clip(cu, 0, w - 1))
-        cv = int(np.clip(cv, 0, h - 1))
-        cv2.circle(out, (cu, cv), 11, (0, 255, 0), 2, lineType=cv2.LINE_AA)
-        cv2.circle(out, (cu, cv), 4, (0, 255, 0), -1, lineType=cv2.LINE_AA)
-        cv2.putText(
-            out, "COM now", (min(cu + 12, w - 70), max(cv - 10, 14)),
-            font, 0.45, (0, 255, 0), 1, cv2.LINE_AA,
-        )
-    else:
-        cu = cv = None
-
-    targets: List[Tuple[float, float]] = []
-    if target_uv is not None:
-        targets.append(target_uv)
-    if target_uv_list:
-        targets.extend(target_uv_list)
-
-    for i, tuv in enumerate(targets):
-        tu, tv = int(round(tuv[0])), int(round(tuv[1]))
-        tu = int(np.clip(tu, 0, w - 1))
-        tv = int(np.clip(tv, 0, h - 1))
-        cv2.circle(out, (tu, tv), 11, (0, 140, 255), 2, lineType=cv2.LINE_AA)
-        cv2.circle(out, (tu, tv), 4, (0, 140, 255), -1, lineType=cv2.LINE_AA)
-        if len(targets) == 1:
-            cv2.putText(
-                out, "COM goal", (min(tu + 12, w - 80), min(tv + 18, h - 6)),
-                font, 0.45, (0, 140, 255), 1, cv2.LINE_AA,
-            )
-            if cu is not None:
-                cv2.line(out, (cu, cv), (tu, tv), (0, 255, 255), 1, cv2.LINE_AA)
-                mid_x = int((cu + tu) / 2)
-                mid_y = int((cv + tv) / 2)
-                cv2.putText(
-                    out, "align COM", (mid_x, max(mid_y - 6, 12)),
-                    font, 0.42, (0, 255, 255), 1, cv2.LINE_AA,
-                )
-
-    if legend and cur_uv is not None:
-        cv2.putText(
-            out, "Align green COM now -> orange COM goal",
-            (8, 18), font, 0.42, (255, 255, 255), 1, cv2.LINE_AA,
-        )
-
-    return out
-
-
 def _parse_release_decision(response: str) -> bool:
     """Extract release decision from VLM JSON or prose response."""
     import json
@@ -333,10 +232,15 @@ def _verifier_place_success(
     place_direction: str,
     margin_initial: float = 0.05,
     margin_table: float = 0.03,
+    *,
+    placement_criterion: str = "",
+    task_description: str = "",
 ) -> Tuple[bool, Dict[str, Any]]:
     from benchmark.pipeline.questions.direction_verdict import (
         compute_four_predicates,
         pddl_success_for_instruction,
+        predicates_as_dict,
+        resolve_placement_criterion,
         resolve_table_center_from_pipeline_image_center,
         resolve_table_center_world,
     )
@@ -348,9 +252,13 @@ def _verifier_place_success(
     preds, details = compute_four_predicates(
         obj_final, obj_initial, tcw, margin_initial, margin_table,
     )
-    ok = pddl_success_for_instruction(place_direction, preds)
+    criterion = placement_criterion or resolve_placement_criterion(
+        task_description, place_direction,
+    )
+    ok = pddl_success_for_instruction(place_direction, preds, criterion)
     return ok, {
-        "predicates": preds,
+        "placement_criterion": criterion,
+        "predicates": predicates_as_dict(preds),
         "details": details,
         "object_com_final": obj_final.tolist(),
     }
@@ -454,6 +362,23 @@ def run_closed_loop_placement(
         return False
 
     goal_tiles = goal_region_tiles(cfg.place_direction, grid_n)
+    from benchmark.runner.episode_utils import place_goal_screen_phrase
+    from benchmark.pipeline.questions.direction_verdict import resolve_placement_criterion
+
+    task_desc = task_description or cfg.task_description
+    placement_criterion = cfg.placement_criterion or resolve_placement_criterion(
+        task_desc, cfg.place_direction,
+    )
+    screen_goal = place_goal_screen_phrase(cfg.place_direction)
+
+    def _run_verifier() -> Tuple[bool, Dict[str, Any]]:
+        return _verifier_place_success(
+            pipeline,
+            obj_initial,
+            cfg.place_direction,
+            placement_criterion=placement_criterion,
+            task_description=task_desc,
+        )
     device = pipeline.sim.device
     ee_pos, ee_quat = pipeline.get_ee_pose()
     ee_quat_current = torch.tensor(ee_quat, dtype=torch.float32, device=device).unsqueeze(0)
@@ -486,7 +411,10 @@ def run_closed_loop_placement(
     except Exception:
         current_tile = pixel_to_tile(w / 2, h / 2, w, h, grid_n)
 
-    print(f"[ClosedLoop] start_tile={current_tile} grid={grid_n}x{grid_n} max_steps={cfg.max_steps}")
+    print(
+        f"[ClosedLoop] start_tile={current_tile} grid={grid_n}x{grid_n} max_steps={cfg.max_steps} "
+        f"criterion={placement_criterion}"
+    )
 
     from benchmark.pipeline.questions.forward_dynamics.question import (
         _object_pose_in_ee_frame,
@@ -549,10 +477,26 @@ def run_closed_loop_placement(
             return False
         return True
 
-    from benchmark.pipeline.schedule.at_settle import SettleSnapshot, capture_settle_snapshot
+    from benchmark.pipeline.schedule.at_settle import (
+        SettleSnapshot,
+        build_settle_ar_candidates,
+        capture_settle_snapshot,
+    )
 
     grasping_snap: Optional[SettleSnapshot] = getattr(pipeline, "grasping_snap", None)
     prev_snap: Optional[SettleSnapshot] = pre_snap  # post-grasp seed (gap-2 fallback at step 0)
+    snap_history: List[Tuple[str, SettleSnapshot]] = []
+
+    def _record_snap(label: str, snap: Optional[SettleSnapshot]) -> None:
+        if snap is None:
+            return
+        for _, existing in snap_history:
+            if id(existing) == id(snap):
+                return
+        snap_history.append((label, snap))
+
+    _record_snap("post_grasp", pre_snap)
+    _record_snap("grasping", grasping_snap)
     step_log: List[Dict] = []
     released = False
     wrist_rotated = False  # only rotate once per episode
@@ -573,56 +517,25 @@ def run_closed_loop_placement(
                 pipeline.capture_temporal_order_frame("action_mid_1")
             pipeline.capture_temporal_order_frame(f"settle_{step_idx}")
 
-        ar_emitted = False
         if cfg.floating_at_settle:
             from benchmark.pipeline.schedule.at_settle import (
                 FloatingAtSettleContext,
-                run_ar_from_snaps,
                 run_floating_at_settle,
             )
 
-            # Q4 step -1: grasping → first closed-loop settle (before other floating Q's).
-            if cfg.action_recognition_at_settle and step_idx == 0 and grasping_snap is not None:
-                import time as _time
-
-                _t0 = _time.perf_counter()
-                ar_emitted = run_ar_from_snaps(
-                    pipeline,
-                    grasping_snap,
+            ar_candidates = []
+            if cfg.action_recognition_at_settle:
+                ar_candidates = build_settle_ar_candidates(
                     cur_snap,
-                    move_phase="grasping",
-                    step_idx=0,
-                    pair_gap_substeps=1,
-                    debug=cfg.action_recognition_debug,
-                    axis_experiment=(
-                        cfg.action_recognition_axis_experiment or cfg.action_recognition_debug
-                    ),
-                )
-                if not ar_emitted and prev_snap is not None:
-                    print("    [INFO] Q4 grasping gap-1 skipped, trying post_grasp gap-2")
-                    ar_emitted = run_ar_from_snaps(
-                        pipeline,
-                        prev_snap,
-                        cur_snap,
-                        move_phase="post_grasp",
-                        step_idx=0,
-                        pair_gap_substeps=2,
-                        debug=cfg.action_recognition_debug,
-                        axis_experiment=(
-                            cfg.action_recognition_axis_experiment or cfg.action_recognition_debug
-                        ),
-                    )
-                print(
-                    f"    [PHASE_TIME]   action_recognition(Q4 step-1)="
-                    f"{_time.perf_counter() - _t0:.2f}s",
-                    flush=True,
+                    snap_history,
+                    max_candidates=cfg.max_ar_before_candidates,
                 )
 
             # Q7 GT: grasped → in_progress; otherwise verifier (drop / release)
             q7_gt = "in_progress"
             if cfg.floating_at_settle and cfg.task_completion_at_settle:
                 if not _verifier_holding(pipeline, object_com_initial=obj_initial):
-                    _ok_q7, _ = _verifier_place_success(pipeline, obj_initial, cfg.place_direction)
+                    _ok_q7, _ = _run_verifier()
                     q7_gt = "complete_success" if _ok_q7 else "complete_failure"
 
             run_floating_at_settle(
@@ -633,13 +546,14 @@ def run_closed_loop_placement(
                     task_description=task_description or cfg.task_description,
                     spatial=cfg.spatial_at_settle,
                     point_labeling=cfg.point_labeling_at_settle,
-                    action_recognition=False,
+                    action_recognition=cfg.action_recognition_at_settle and bool(ar_candidates),
                     action_recognition_debug=cfg.action_recognition_debug,
                     action_recognition_axis_experiment=(
                         cfg.action_recognition_axis_experiment
                         or cfg.action_recognition_debug
                     ),
                     after_snap=cur_snap,
+                    before_candidates=ar_candidates,
                     forward_dynamics=cfg.forward_dynamics_at_settle,
                     forward_dynamics_only_first=cfg.forward_dynamics_first_settle_only,
                     point_labeling_while_holding=True,
@@ -653,13 +567,17 @@ def run_closed_loop_placement(
         print(f"  [PHASE_TIME] CL step {step_idx} floating-Qs={_floating_dt:.2f}s", flush=True)
         pre_move_snap = cur_snap
         prev_snap = pre_move_snap
+        _record_snap(f"closed_loop_settle_{step_idx}", cur_snap)
 
         if released or not _verifier_holding(pipeline, object_com_initial=obj_initial):
             reason = "released" if released else "dropped"
             print(f"  [ClosedLoop step {step_idx}] Object {reason} — running verifier")
             _settle(cfg.wait_after_release_steps, gripper_open=True)
-            ok_place, ver = _verifier_place_success(pipeline, obj_initial, cfg.place_direction)
-            print(f"  [ClosedLoop] Drop verifier: {'PASS' if ok_place else 'FAIL'}")
+            ok_place, ver = _run_verifier()
+            print(
+                f"  [ClosedLoop] Drop verifier: {'PASS' if ok_place else 'FAIL'} "
+                f"(criterion={ver.get('placement_criterion')})"
+            )
             step_log.append({"step": step_idx, "current_tile": current_tile,
                              reason: True, "verifier_pass": ok_place, "verifier": ver})
             # Terminal Q7 — definitive GT after extra settle + verifier
@@ -766,15 +684,16 @@ def run_closed_loop_placement(
 {ref_label}.
 
 Task: {task_description}
-Goal: place the object to the {cfg.place_direction} side.{history_block}
+Goal: place the object {screen_goal}.{history_block}
 
 Look at the current image (right) and compare it with the reference (left).
 Should the robot open the gripper and release the object RIGHT NOW?
 
 IMPORTANT rules before releasing:
-- The object MUST have been visibly moved from its original position to a new location on the {cfg.place_direction} side.
-- Do NOT release if the object appears to be at the same position as in the reference image — it must have traveled a clear distance.
-- Only release when the object is clearly displaced to the {cfg.place_direction} compared to where it started.
+- Use the camera/screen view: left and right are directions in the image, not the robot's body frame.
+- The object MUST have been visibly moved from its original position to {screen_goal}.
+- Do NOT release if the object appears to be at the same position as in the reference image — it must have traveled a clear distance across the screen.
+- Only release when the object is clearly on the other side of the screen compared to where it started.
 
 Return JSON only:
 {{"release": true or false, "reason": "<one sentence>"}}"""
@@ -873,6 +792,26 @@ Return JSON only:
                     ee_pos_now = np.asarray(pipeline.get_ee_pose()[0], dtype=np.float64).flatten()[:3]
                     _move_world(ee_pos_now, f"wrist_{rotation_decision}", gripper_open=False, wait_steps=cfg.move_wait_steps)
                     wrist_rotated = True
+                    if cfg.floating_at_settle and cfg.action_recognition_at_settle and pre_move_snap is not None:
+                        from benchmark.pipeline.schedule.at_settle import run_ar_from_snaps
+
+                        post_rot_snap = capture_settle_snapshot(pipeline)
+                        if post_rot_snap is not None:
+                            run_ar_from_snaps(
+                                pipeline,
+                                pre_move_snap,
+                                post_rot_snap,
+                                move_phase=f"wrist_{rotation_decision}_s{step_idx}",
+                                step_idx=step_idx,
+                                pair_gap_substeps=1,
+                                debug=cfg.action_recognition_debug,
+                                axis_experiment=(
+                                    cfg.action_recognition_axis_experiment
+                                    or cfg.action_recognition_debug
+                                ),
+                            )
+                            prev_snap = post_rot_snap
+                            _record_snap(f"wrist_{rotation_decision}_s{step_idx}", post_rot_snap)
                     # Recalculate current_tile from updated object COM after rotation.
                     try:
                         _obj_com_w = pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
@@ -927,7 +866,8 @@ Return JSON only:
 
 Rules:
 - "move" must be exactly one legal 2D neighbor or "stay" (no diagonal unless listed).
-- Move toward the goal. The goal is the {cfg.place_direction} side — prioritize moves that bring the object closer to that side, not just any direction."""
+- Use the camera/screen view: left/right are directions in the image.
+- Move toward the goal: {screen_goal} — prioritize moves that bring the object closer to that side of the screen."""
 
         # The move prompt already embeds episode history textually via
         # history_block; conversational VLM history would be redundant + slow
@@ -1008,7 +948,7 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
         current_tile = move
         ee_pos, ee_quat = pipeline.get_ee_pose()
 
-        # Q4 after each grid move: pre-move settle vs post-move settle.
+        # Q4 after each grid move: pre-move settle vs post-move (extra Q4 beyond settle-level).
         if cfg.floating_at_settle and cfg.action_recognition_at_settle and pre_move_snap is not None:
             from benchmark.pipeline.schedule.at_settle import run_ar_from_snaps
 
@@ -1021,7 +961,7 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
                     pipeline,
                     pre_move_snap,
                     post_move_snap,
-                    move_phase=f"closed_loop_settle_{step_idx}",
+                    move_phase=f"closed_loop_move_{step_idx}",
                     step_idx=step_idx,
                     pair_gap_substeps=1,
                     debug=cfg.action_recognition_debug,
@@ -1030,6 +970,7 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
                     ),
                 )
                 prev_snap = post_move_snap
+                _record_snap(f"closed_loop_move_{step_idx}", post_move_snap)
             print(
                 f"    [PHASE_TIME]   action_recognition(Q4 post-move)="
                 f"{_time.perf_counter() - _t0:.2f}s",

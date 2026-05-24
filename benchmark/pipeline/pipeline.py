@@ -630,8 +630,10 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
             f"Answer with the color name ({' / '.join(color_names)}).\n\nAnswer:"
         )
 
-        # Query VLM
-        response = self._query_vlm(annotated, prompt, use_history=False)
+        vlm_image = annotated.copy()
+
+        # Query VLM (clean image — prompt is text-only, not burned into pixels)
+        response = self._query_vlm(vlm_image, prompt, use_history=False)
 
         # Parse the chosen color. Prefer a color word after "Answer:"; fall back
         # to the first color mentioned anywhere.
@@ -657,14 +659,14 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
             "selected_idx": selected_idx,
             "selected_label": color_names[selected_idx],
             "raw_response": response,
-            "timestamp": time.time()
+            "timestamp": time.time(),
+            "_annotated_rgb": vlm_image,
+            "_prompt_text": prompt,
+            "_question_text": question_text,
         }
 
         self.question_history.append(result)
         print(f"  → Selected: {result['selected_label']} (candidate #{selected_idx})")
-
-        # Save annotated image
-        self._save_image(annotated, f"grasp_selection_{self.current_step}")
 
         return result
 

@@ -1,23 +1,26 @@
 """
-Left/right *instruction* evaluation as four independent boolean predicates (world +X “right”).
+Left/right placement evaluation as four independent boolean predicates (world +X “right”).
 
-This module lives at `benchmark/` (not under `sim_env/pddl/`) so `run_benchmark` can import it
-without executing `pddl/__init__.py` (which pulls Isaac/Omni and breaks early startup).
+Two distinct success notions (do not conflate):
+  - from_initial: object moved left/right relative to its *starting* COM (``*_to_initial``).
+  - table_side:   object ended on the left/right *half of the table* (``*_part_of_table``).
 
-The four T/F values are *not* an AND of the user goal: for instruction "right" the success
-is right_to_initial AND right_part_of_table; for "left", left_to_initial AND left_part_of_table.
+``pddl_success_for_instruction`` applies exactly one criterion (or legacy ``both`` = AND).
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import numpy as np
 
 Array = Union[np.ndarray, List[float]]
+
+PlacementCriterion = Literal["from_initial", "table_side", "both"]
 
 
 @dataclass
@@ -62,16 +65,77 @@ def compute_four_predicates(
     return p, details
 
 
+def resolve_placement_criterion(
+    task_description: str,
+    place_direction: str = "right",
+) -> PlacementCriterion:
+    """
+    Pick which predicate family defines placement success for this episode.
+
+    - table_side:   on the correct half of the table / screen (``*_part_of_table``).
+    - from_initial: displaced left/right from start (``*_to_initial``).
+    - both:         legacy strict AND of the direction-matched pair.
+    """
+    td = (task_description or "").strip().lower()
+    if any(
+        k in td
+        for k in (
+            "other side of the screen",
+            "side of the screen",
+            "right side of the screen",
+            "left side of the screen",
+            "side of the table",
+        )
+    ):
+        return "table_side"
+    if re.search(r"\b(move|moved|place[d]?)\b.*\bto the (left|right)\b", td):
+        return "from_initial"
+    if re.search(r"\bto the (left|right)\b", td) and "rotate" not in td:
+        return "from_initial"
+    # Default aligns with grid goal_region_tiles + screen-relative closed-loop prompts.
+    return "table_side"
+
+
+def predicates_as_dict(p: FourPredicates) -> Dict[str, bool]:
+    """Human-readable predicate names (legacy short keys kept for compatibility)."""
+    return {
+        "moved_right_from_initial": p.right_to_initial,
+        "on_right_side_of_table": p.right_part_of_table,
+        "moved_left_from_initial": p.left_to_initial,
+        "on_left_side_of_table": p.left_part_of_table,
+        "right_to_initial": p.right_to_initial,
+        "right_part_of_table": p.right_part_of_table,
+        "left_to_initial": p.left_to_initial,
+        "left_part_of_table": p.left_part_of_table,
+    }
+
+
 def pddl_success_for_instruction(
     direction: str,
     p: FourPredicates,
+    criterion: PlacementCriterion = "table_side",
 ) -> bool:
     d = (direction or "").strip().lower()
-    if d == "right":
-        return p.right_to_initial and p.right_part_of_table
-    if d == "left":
-        return p.left_to_initial and p.left_part_of_table
-    raise ValueError(f"direction must be 'left' or 'right', got {direction!r}")
+    c = (criterion or "table_side").strip().lower()
+    if c == "both":
+        if d == "right":
+            return p.right_to_initial and p.right_part_of_table
+        if d == "left":
+            return p.left_to_initial and p.left_part_of_table
+        raise ValueError(f"direction must be 'left' or 'right', got {direction!r}")
+    if c == "from_initial":
+        if d == "right":
+            return p.right_to_initial
+        if d == "left":
+            return p.left_to_initial
+        raise ValueError(f"direction must be 'left' or 'right', got {direction!r}")
+    if c == "table_side":
+        if d == "right":
+            return p.right_part_of_table
+        if d == "left":
+            return p.left_part_of_table
+        raise ValueError(f"direction must be 'left' or 'right', got {direction!r}")
+    raise ValueError(f"unknown placement criterion {criterion!r}")
 
 
 def resolve_table_center_from_pipeline_image_center(pipeline) -> np.ndarray:
@@ -122,6 +186,8 @@ def build_verdict_dict(
     table_center_world: Array,
     margin_wrt_initial: float = 0.05,
     margin_wrt_table: float = 0.03,
+    task_description: str = "",
+    placement_criterion: PlacementCriterion | str = "",
 ) -> Dict[str, Any]:
     p, ddetails = compute_four_predicates(
         object_com_final,
@@ -130,9 +196,16 @@ def build_verdict_dict(
         margin_wrt_initial=margin_wrt_initial,
         margin_wrt_table=margin_wrt_table,
     )
-    ok = pddl_success_for_instruction(place_direction, p)
+    criterion = (
+        placement_criterion
+        or resolve_placement_criterion(task_description, place_direction)
+    )
+    ok = pddl_success_for_instruction(place_direction, p, criterion)
+    named = predicates_as_dict(p)
     return {
         "place_direction": place_direction,
+        "placement_criterion": criterion,
+        "task_description": (task_description or "").strip() or None,
         "axis": "world_x_plus_is_right",
         "margins_m": {
             "wrt_object_initial": margin_wrt_initial,
@@ -142,12 +215,7 @@ def build_verdict_dict(
         "object_com_final": [float(x) for x in np.asarray(object_com_final).reshape(-1)[:3]],
         "table_center_world": [float(x) for x in np.asarray(table_center_world).reshape(-1)[:3]],
         "deltas_m": ddetails,
-        "predicates": {
-            "right_to_initial": p.right_to_initial,
-            "right_part_of_table": p.right_part_of_table,
-            "left_to_initial": p.left_to_initial,
-            "left_part_of_table": p.left_part_of_table,
-        },
+        "predicates": named,
         "pddl_success_for_instruction": ok,
     }
 
@@ -186,7 +254,9 @@ def write_episode_verdict(
         "schema": "openreal2sim.benchmark.episode_v1",
         "main_task": main_task,
         "placement_pddl_verdict": str(pddl_verdict_path) if pddl_verdict_path else None,
-        "placement_success_field": "pddl_success_for_instruction (inside pddl_direction_verdict.json)",
+        "placement_success_field": (
+            "pddl_success_for_instruction (uses placement_criterion: from_initial | table_side | both)"
+        ),
         "floating_questions": floating,
         "question_type_counts": _count_types(question_history),
     }

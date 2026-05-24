@@ -23,7 +23,7 @@ SEED_SALT="${SEED_SALT:-0}"
 
 SKIP_EXISTING="${SKIP_EXISTING:-1}"
 MAX_TASKS="${MAX_TASKS:-0}"
-GPU_LOCK="${GPU_LOCK:-1}"
+GPU_LOCK="${GPU_LOCK:-0}"
 
 LOG_DIR="${REPO_ROOT}/benchmark/output/batch_logs/${OUTPUT_TAG}"
 SUMMARY_DIR="${REPO_ROOT}/benchmark/output/batch_summary/${OUTPUT_TAG}"

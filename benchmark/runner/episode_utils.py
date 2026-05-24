@@ -11,19 +11,30 @@ import numpy as np
 import torch
 
 _PLACE_WORD_RE = re.compile(r"\bplace(?:d|s|ing)?\b", re.IGNORECASE)
-_DEFAULT_PLACE_SUFFIX = " Then place it on the ground."
+
+
+def place_goal_screen_phrase(place_direction: str = "right") -> str:
+    """Camera/screen-relative placement goal for VLM prompts (not world-frame left/right)."""
+    d = (place_direction or "right").strip().lower()
+    if d == "left":
+        return "on the other side of the screen (to the left in the image)"
+    return "on the other side of the screen (to the right in the image)"
 
 
 def ensure_place_in_task_description(
     task_description: str,
     *,
-    suffix: str = _DEFAULT_PLACE_SUFFIX,
+    place_direction: str = "right",
+    suffix: str | None = None,
 ) -> str:
     """Append a ground-placement clause when the description lacks any place* word."""
     td = (task_description or "").strip()
     if not td or _PLACE_WORD_RE.search(td):
         return td
     sep = "" if td.endswith((".", "!", "?")) else "."
+    if suffix is None:
+        goal = place_goal_screen_phrase(place_direction)
+        suffix = f" Then place it on the ground {goal}."
     return f"{td}{sep}{suffix}"
 
 

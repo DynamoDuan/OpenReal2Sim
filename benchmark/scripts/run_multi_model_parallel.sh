@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Multi-model benchmark: 6 cloud VLMs × N scenes in parallel.
 #
-# GPU layout (default): 2 workers each on GPUs 0, 4, 7.
-# Same-GPU workers share a flock lock (1 Isaac sim at a time per GPU).
+# GPU layout (default): 2 workers each on GPUs 0, 4, 7 (6 Isaac processes in parallel).
+# Set GPU_LOCK=1 only if you hit OOM and want 1 sim per GPU.
 #
 # Usage:
 #   bash benchmark/scripts/run_multi_model_parallel.sh
@@ -10,7 +10,8 @@
 #   GPUS=0,4,7 bash benchmark/scripts/run_multi_model_parallel.sh
 #
 # Monitor:
-#   tail -f benchmark/output/batch_summary/multi_vlm_v1/progress_claude_w0.log
+#   bash benchmark/scripts/show_multi_model_progress.sh multi_vlm_v1
+#   watch -n 5 bash benchmark/scripts/show_multi_model_progress.sh multi_vlm_v1
 
 set -uo pipefail
 
@@ -25,7 +26,7 @@ MAX_SCENES="${MAX_SCENES:-20}"
 PORT_BASE="${PORT_BASE:-5000}"
 GPUS="${GPUS:-0,4,7}"
 SEED_SALT="${SEED_SALT:-0}"
-GPU_LOCK="${GPU_LOCK:-1}"
+GPU_LOCK="${GPU_LOCK:-0}"
 START_SERVERS="${START_SERVERS:-1}"
 STOP_SERVERS="${STOP_SERVERS:-0}"
 

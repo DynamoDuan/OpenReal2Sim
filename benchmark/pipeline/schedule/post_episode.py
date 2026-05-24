@@ -129,6 +129,7 @@ def run_post_episode_questions(
                 table_center_world=tcw,
                 margin_wrt_initial=pddl_margin_initial,
                 margin_wrt_table=pddl_margin_table,
+                task_description=task_description,
             )
             print(f"    [INFO] PDDL direction verdict -> {pddl_path}")
         except Exception as e:

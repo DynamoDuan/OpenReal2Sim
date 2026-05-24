@@ -170,7 +170,7 @@ from benchmark.pipeline.questions.task_completion import (
     _parse_abc,
     _success_placement_hint,
 )
-from benchmark.runner.episode_utils import ensure_place_in_task_description
+from benchmark.runner.episode_utils import ensure_place_in_task_description, place_goal_screen_phrase
 
 def test_parse_abc_valid():
     assert _parse_abc("Answer: B") == "B"
@@ -183,22 +183,35 @@ def test_is_rotation_task():
     assert not _is_rotation_task("Place the object to the right.")
 
 
+def test_place_goal_screen_phrase():
+    assert place_goal_screen_phrase("right") == (
+        "on the other side of the screen (to the right in the image)"
+    )
+    assert place_goal_screen_phrase("left") == (
+        "on the other side of the screen (to the left in the image)"
+    )
+
+
 def test_ensure_place_in_task_description():
     assert ensure_place_in_task_description(
-        "Pick up the pen and rotate counter-clockwise."
-    ) == "Pick up the pen and rotate counter-clockwise. Then place it on the ground."
+        "Pick up the pen and rotate counter-clockwise.", place_direction="right"
+    ) == (
+        "Pick up the pen and rotate counter-clockwise. "
+        "Then place it on the ground on the other side of the screen (to the right in the image)."
+    )
     assert ensure_place_in_task_description(
         "Pick up the pen and place it on the ground."
     ) == "Pick up the pen and place it on the ground."
-    assert ensure_place_in_task_description("Replace the cap") == (
-        "Replace the cap. Then place it on the ground."
+    assert ensure_place_in_task_description("Replace the cap", place_direction="right") == (
+        "Replace the cap. Then place it on the ground on the other side of the screen (to the right in the image)."
     )
 
 
 def test_success_placement_hint():
     assert _success_placement_hint(
-        "Pick up the pen and rotate counter-clockwise. Then place it on the ground."
-    ) == "on the ground"
+        "Pick up the pen and rotate counter-clockwise. "
+        "Then place it on the ground on the other side of the screen (to the right in the image)."
+    ) == "on the other side of the screen (to the right in the image)"
     assert _success_placement_hint("Place the object to the right") == "to the right side"
     assert _success_placement_hint("Pick up the mug") == "on the ground"
 

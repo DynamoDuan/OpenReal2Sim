@@ -23,15 +23,25 @@ def get_project_root() -> Path:
 
 
 def load_task_config(key: str, project_root: Optional[Path] = None) -> dict:
-    """Load task config from task.json (or fallback paths)."""
+    """Load task config from ok_task (or fallback paths when OK_TASK_ONLY=0)."""
+    import os
+
     root = project_root or _project_root
-    candidates = [
-        root / "ok_task" / key / "task.json",
-        root / "tasks" / key / "task.json",
-        root / "ok_task" / key / "task_config.json",
-        root / "tasks" / key / "task_config.json",
-        root / "outputs" / key / "task_config.json",
-    ]
+    ok_task_dir = Path(os.environ.get("OK_TASK_DIR", str(root / "ok_task")))
+    ok_only = os.environ.get("OK_TASK_ONLY", "1").strip().lower() not in ("0", "false", "no")
+    if ok_only:
+        candidates = [
+            ok_task_dir / key / "task.json",
+            ok_task_dir / key / "task_config.json",
+        ]
+    else:
+        candidates = [
+            ok_task_dir / key / "task.json",
+            root / "tasks" / key / "task.json",
+            ok_task_dir / key / "task_config.json",
+            root / "tasks" / key / "task_config.json",
+            root / "outputs" / key / "task_config.json",
+        ]
     for path in candidates:
         if path.exists():
             with open(path) as f:

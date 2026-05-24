@@ -33,6 +33,12 @@ def _is_rotation_task(task_description: str) -> bool:
 def _success_placement_hint(task_description: str) -> str:
     """Short phrase for Q7 option B — where success means the object ended up."""
     td_lower = (task_description or "").strip().lower()
+    if "other side of the screen" in td_lower:
+        if "left in the image" in td_lower:
+            return "on the other side of the screen (to the left in the image)"
+        if "right in the image" in td_lower:
+            return "on the other side of the screen (to the right in the image)"
+        return "on the other side of the screen"
     if "on the ground" in td_lower or "on ground" in td_lower:
         return "on the ground"
     m = re.search(r"\bto the (left|right)\b", td_lower)
@@ -119,6 +125,8 @@ def resolve_task_completion_gt_status(
         place_direction,
         margin_initial=pddl_margin_initial,
         margin_table=pddl_margin_table,
+        placement_criterion="",
+        task_description=task_description,
     )
     return "complete_success" if ok else "complete_failure"
 

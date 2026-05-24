@@ -2,8 +2,8 @@
 """
 Multi-VLM benchmark — one Isaac process, multiple HTTP VLM servers in sequence.
 
-Each model gets a full episode rerun with sim reset, 20 m Q1 park, and a distinct
-``seed_salt`` (so Q1/Q6 shuffles differ per VLM). VLM inference stays server-side.
+Each model gets a full episode rerun with sim reset, 20 m Q1 park, and shared
+``seed_salt`` (default 0 for fair cross-model comparison). VLM inference stays server-side.
 
 Usage:
     # Start one server per model (different ports):
@@ -49,6 +49,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated output tags (same length as --vlm-urls)",
     )
     parser.add_argument("--output-tag", default="multi_vlm", help="Shared output tag prefix")
+    parser.add_argument("--seed-salt", type=int, default=0,
+                        help="Episode seed salt for all VLMs (default 0 = fair comparison)")
     parser.add_argument("--config", default=None, metavar="FILE", help="YAML defaults")
 
     parser.add_argument("--placement-mode", default="ee_com_xy_ground")
@@ -135,6 +137,7 @@ def main() -> None:
             floating_at_settle=bool(args.floating_at_settle),
             wrist_rotation=bool(args.wrist_rotation),
             wrist_rotation_deg=float(args.wrist_rotation_delta),
+            seed_salt=int(args.seed_salt),
         )
     except Exception as e:
         import traceback

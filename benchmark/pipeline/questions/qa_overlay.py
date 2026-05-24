@@ -1,8 +1,40 @@
 """Shared utility: stamp a Q/A summary strip onto a panel image."""
 from __future__ import annotations
 
+import textwrap
+
 import cv2
 import numpy as np
+
+
+def stamp_prompt(img: np.ndarray, prompt: str, *, width: int = 92) -> np.ndarray:
+    """Return a copy of img (RGB) with a dark strip at the bottom showing the prompt."""
+    img = img.copy()
+    h, w = img.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale, thick = 0.42, 1
+
+    lines: list[str] = []
+    for paragraph in (prompt or "").splitlines():
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        lines.extend(textwrap.wrap(paragraph, width=width) or [paragraph])
+
+    if not lines:
+        return img
+
+    strip_h = 14 + 16 * len(lines)
+    overlay = img.copy()
+    cv2.rectangle(overlay, (0, h - strip_h), (w, h), (0, 0, 0), -1)
+    img = cv2.addWeighted(overlay, 0.6, img, 0.4, 0)
+
+    y = h - strip_h + 13
+    for line in lines:
+        cv2.putText(img, line, (5, y), font, scale, (220, 220, 220), thick, cv2.LINE_AA)
+        y += 16
+
+    return img
 
 
 def stamp_qa(
@@ -13,6 +45,8 @@ def stamp_qa(
     *,
     ok: bool | None = None,
     extra: str = "",
+    prompt_full: str = "",
+    wrap_width: int = 100,
 ) -> np.ndarray:
     """Return a copy of img (RGB) with a dark strip at the bottom showing Q/A info."""
     img = img.copy()
@@ -20,9 +54,19 @@ def stamp_qa(
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale, thick = 0.42, 1
 
-    lines = []
-    q_text = question_short if len(question_short) <= 90 else question_short[:87] + "..."
-    lines.append(("Q: " + q_text, (220, 220, 220)))
+    lines: list[tuple[str, tuple[int, int, int]]] = []
+    if prompt_full:
+        for paragraph in (prompt_full or "").splitlines():
+            paragraph = paragraph.strip()
+            if not paragraph:
+                continue
+            wrapped = textwrap.wrap(paragraph, width=wrap_width) or [paragraph]
+            for i, line in enumerate(wrapped):
+                prefix = "PROMPT: " if i == 0 else "        "
+                lines.append((prefix + line, (220, 220, 220)))
+    else:
+        q_text = question_short if len(question_short) <= 90 else question_short[:87] + "..."
+        lines.append(("Q: " + q_text, (220, 220, 220)))
 
     if ok is True:
         ans_color = (0, 255, 128)

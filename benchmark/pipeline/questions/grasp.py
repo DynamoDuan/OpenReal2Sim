@@ -380,6 +380,9 @@ def run_grasp_question(
     res = pipeline.ask_grasp_question(pipeline_cands, question_text=qtext)
     correct = next(c for c in shuffled if c["is_correct"])
     is_ok = res.get("selected_label") == correct["label"]
+    annotated = res.pop("_annotated_rgb", None)
+    prompt_text = res.pop("_prompt_text", "")
+    res.pop("_question_text", None)
     if pipeline.question_history:
         pipeline.question_history[-1].update(
             {
@@ -389,6 +392,18 @@ def run_grasp_question(
                 "internal_order": shuffled,
             }
         )
+    if annotated is not None:
+        from benchmark.pipeline.questions.qa_overlay import stamp_qa
+
+        review = stamp_qa(
+            annotated,
+            qtext,
+            correct["label"],
+            res.get("selected_label", "?"),
+            ok=is_ok,
+            prompt_full=prompt_text,
+        )
+        pipeline._save_image(review, f"grasp_selection_{pipeline.current_step}_review")
     print(
         f"    [INFO] Q1: VLM {res.get('selected_label')} "
         f"vs GT {correct['label']} -> {'ok' if is_ok else 'mismatch'}"

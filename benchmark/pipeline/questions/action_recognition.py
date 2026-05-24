@@ -528,6 +528,80 @@ def _q4_color_legend() -> str:
     return ", ".join(Q4_ARROW_COLOR_NAMES)
 
 
+def _task_description(pipeline: Any) -> str:
+    for attr in ("forward_dynamics_task_description", "task_description"):
+        val = str(getattr(pipeline, attr, "") or "").strip()
+        if val:
+            return val
+    try:
+        tc = getattr(pipeline, "task_config", None) or {}
+        desc = tc.get("task_desc")
+        if isinstance(desc, list) and desc:
+            return str(desc[0]).strip()
+        for key in ("description", "task", "instruction"):
+            val = str(tc.get(key) or "").strip()
+            if val:
+                return val
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _ar_translation_prompt(task_desc: str) -> str:
+    task_line = f"Task: {task_desc}\n\n" if task_desc else ""
+    colors = _q4_color_legend()
+    return (
+        f"{task_line}"
+        "You are given two robot-scene images.\n"
+        "Image 1 (BEFORE): four colored arrows from the white dot at the gripper tip "
+        f"({colors}).\n"
+        "Image 2 (AFTER): the scene after the same motion step.\n\n"
+        "Which arrow COLOR on Image 1 (BEFORE) best matches the direction "
+        "the gripper tip actually moved from BEFORE to AFTER?\n\n"
+        f"Reply with exactly one color: {colors}.\n"
+        "Return exactly one line:\nAnswer: <color>\nExample: Answer: blue"
+    )
+
+
+def _ar_rotation_prompt(task_desc: str) -> str:
+    task_line = f"Task: {task_desc}\n\n" if task_desc else ""
+    colors = _q4_color_legend()
+    return (
+        f"{task_line}"
+        "You are given two robot-scene images.\n"
+        "Image 1 (BEFORE): four colored arc arrows around the gripper tip "
+        f"({colors}).\n"
+        "Image 2 (AFTER): the scene after the same rotation step.\n\n"
+        "Which arc COLOR on Image 1 (BEFORE) best matches how the gripper "
+        "actually rotated from BEFORE to AFTER?\n\n"
+        f"Reply with exactly one color: {colors}.\n"
+        "Return exactly one line:\nAnswer: <color>\nExample: Answer: blue"
+    )
+
+
+def _save_ar_human_review(
+    pipeline: Any,
+    panel: np.ndarray,
+    prompt: str,
+    gt: str,
+    pred: str,
+    *,
+    ok: bool,
+    out_path: Any,
+) -> None:
+    from benchmark.pipeline.questions.qa_overlay import stamp_qa
+
+    review = stamp_qa(
+        panel,
+        "Q4 action recognition",
+        gt,
+        pred,
+        ok=ok,
+        prompt_full=prompt,
+    )
+    cv2.imwrite(str(out_path), cv2.cvtColor(review, cv2.COLOR_RGB2BGR))
+
+
 def _parse_q4_color(response: str) -> Optional[str]:
     """Parse VLM answer as one of green/orange/blue/magenta."""
     raw = (response or "").strip().lower()
@@ -659,11 +733,6 @@ def _draw_rotation_mcq(
         pts[:, 0] = np.clip(pts[:, 0], 0, w - 1)
         pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
         cv2.polylines(img, [pts], False, color_bgr, 2, cv2.LINE_AA)
-        label_pt = (int(np.clip(xs[len(xs) // 3], 0, w - 1)), int(np.clip(ys[len(ys) // 3], 0, h - 1)))
-        cv2.putText(
-            img, color_name, (label_pt[0] + 4, label_pt[1] - 4),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color_bgr, 1, cv2.LINE_AA,
-        )
 
         # Arrowhead at arc endpoint
         end = pts[-1]
@@ -710,16 +779,8 @@ def _emit_rotation_mcq(
 
     pair_img = _build_pair(annotated, rgb_after)
 
-    prompt = (
-        "You are given two robot-scene images.\n"
-        "Image 1 (BEFORE): four colored arc arrows around the gripper tip; "
-        f"each arc is labeled with its color ({_q4_color_legend()}).\n"
-        "Image 2 (AFTER): the scene after the rotation.\n\n"
-        "Which **color** arc best matches how the gripper actually rotated "
-        "from BEFORE to AFTER?\n\n"
-        f"Reply with exactly one color word: {_q4_color_legend()}.\n"
-        "Return exactly one line:\nAnswer: <color>\nExample: Answer: blue"
-    )
+    task_desc = _task_description(pipeline)
+    prompt = _ar_rotation_prompt(task_desc)
 
     try:
         raw = pipeline._query_vlm([annotated, rgb_after], prompt, use_history=False)  # noqa: SLF001
@@ -758,18 +819,7 @@ def _emit_rotation_mcq(
         pipeline.output_dir
         / f"action_recognition_{move_phase}_s{move_substep_index:04d}_g{pair_gap_substeps:02d}_rot.png"
     )
-    try:
-        from benchmark.pipeline.questions.qa_overlay import stamp_qa  # noqa: PLC0415
-        _ann = stamp_qa(
-            pair_img,
-            f"Which color arc matches rotation? ({_q4_color_legend()})",
-            gt_color,
-            pred_color,
-            ok=ok,
-        )
-        cv2.imwrite(str(out), cv2.cvtColor(_ann, cv2.COLOR_RGB2BGR))
-    except Exception:  # noqa: BLE001
-        cv2.imwrite(str(out), cv2.cvtColor(pair_img, cv2.COLOR_RGB2BGR))
+    _save_ar_human_review(pipeline, pair_img, prompt, gt_color, pred_color, ok=ok, out_path=out)
 
     return True
 
@@ -823,10 +873,6 @@ def _draw_arrow_mcq(
 
         cv2.arrowedLine(img, (ox, oy), (ex, ey), color_bgr, 3,
                         tipLength=0.28, line_type=cv2.LINE_AA)
-        cv2.putText(
-            img, color_name, (ex + 4, ey - 4),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.55, color_bgr, 2, cv2.LINE_AA,
-        )
 
     # Origin marker at gripper tip
     cv2.circle(img, (ox, oy), 5, (255, 255, 255), -1, lineType=cv2.LINE_AA)
@@ -838,12 +884,41 @@ def _draw_arrow_mcq(
 def _build_pair(
     before_annotated: np.ndarray,
     after_clean: np.ndarray,
-    thumb_h: int = 300,
-    thumb_w: int = 400,
+    thumb_h: int = 360,
+    thumb_w: int = 480,
+    *,
+    with_legend: bool = True,
 ) -> np.ndarray:
+    """Side-by-side BEFORE|AFTER panel with optional color legend strip."""
     a = cv2.resize(before_annotated, (thumb_w, thumb_h))
-    b = cv2.resize(after_clean,      (thumb_w, thumb_h))
-    return np.hstack([a, b])
+    b = cv2.resize(after_clean, (thumb_w, thumb_h))
+
+    for panel, label in ((a, "BEFORE"), (b, "AFTER")):
+        bgr = cv2.cvtColor(panel, cv2.COLOR_RGB2BGR)
+        cv2.rectangle(bgr, (0, 0), (thumb_w, 30), (0, 0, 0), -1)
+        cv2.putText(
+            bgr, label, (10, 22),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA,
+        )
+        panel[:] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    pair = np.hstack([a, b])
+    if not with_legend:
+        return pair
+
+    legend_h = 38
+    leg_bgr = np.full((legend_h, pair.shape[1], 3), 240, dtype=np.uint8)
+    x = 12
+    for name, color_bgr in zip(Q4_ARROW_COLOR_NAMES, Q4_ARROW_COLORS_BGR):
+        cv2.rectangle(leg_bgr, (x, 10), (x + 20, 28), color_bgr, -1)
+        cv2.rectangle(leg_bgr, (x, 10), (x + 20, 28), (80, 80, 80), 1)
+        cv2.putText(
+            leg_bgr, name, (x + 26, 24),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (30, 30, 30), 1, cv2.LINE_AA,
+        )
+        x += int(pair.shape[1] / len(Q4_ARROW_COLOR_NAMES))
+    leg = cv2.cvtColor(leg_bgr, cv2.COLOR_BGR2RGB)
+    return np.vstack([pair, leg])
 
 
 def _save_action_recognition_debug(
@@ -1057,17 +1132,8 @@ def run_action_recognition_question(
 
     pair_img = _build_pair(annotated, rgb_after)
 
-    # ── VLM query ─────────────────────────────────────────────────────────────
-    prompt = (
-        "You are given two robot-scene images.\n"
-        "Image 1 (BEFORE): four colored arrows from the gripper tip; "
-        f"each arrow is labeled with its color ({_q4_color_legend()}).\n"
-        "Image 2 (AFTER): the scene after the movement.\n\n"
-        "Which **color** arrow best matches the direction the gripper tip "
-        "actually moved from BEFORE to AFTER?\n\n"
-        f"Reply with exactly one color word: {_q4_color_legend()}.\n"
-        "Return exactly one line:\nAnswer: <color>\nExample: Answer: blue"
-    )
+    task_desc = _task_description(pipeline)
+    prompt = _ar_translation_prompt(task_desc)
 
     try:
         raw = pipeline._query_vlm([annotated, rgb_after], prompt, use_history=False)  # noqa: SLF001
@@ -1110,13 +1176,7 @@ def run_action_recognition_question(
         pipeline.output_dir
         / f"action_recognition_{move_phase}_s{move_substep_index:04d}_g{pair_gap_substeps:02d}.png"
     )
-    try:
-        from benchmark.pipeline.questions.qa_overlay import stamp_qa
-        q_caption = f"Which color arrow matches motion? ({_q4_color_legend()})"
-        _annotated_ar = stamp_qa(pair_img, q_caption, gt_color, pred_color, ok=ok)
-        cv2.imwrite(str(out), cv2.cvtColor(_annotated_ar, cv2.COLOR_RGB2BGR))
-    except Exception:  # noqa: BLE001
-        cv2.imwrite(str(out), cv2.cvtColor(pair_img, cv2.COLOR_RGB2BGR))
+    _save_ar_human_review(pipeline, pair_img, prompt, gt_color, pred_color, ok=ok, out_path=out)
 
     if debug:
         _save_action_recognition_debug(
