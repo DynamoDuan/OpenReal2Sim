@@ -100,6 +100,25 @@ def _scene_json_path(outputs_dir: Path, key: str) -> Path:
     return outputs_dir / key / "simulation" / "scene.json"
 
 
+def _has_reference_trajectory(tasks_dir: Path, key: str) -> bool:
+    """True iff <tasks_dir>/<key>/task.json has a non-empty reference_trajectory.
+
+    Peiqi's ``load_task_json_sim_parameters`` raises FATAL ERROR when the field is
+    null or empty.  Catching it here avoids spinning up Docker + Isaac Sim
+    (~10 min per scene) only to abort during bootstrap.
+    """
+    import json as _json
+    tj = tasks_dir / key / "task.json"
+    if not tj.exists():
+        return False
+    try:
+        d = _json.loads(tj.read_text())
+    except Exception:
+        return False
+    rt = d.get("reference_trajectory")
+    return isinstance(rt, list) and len(rt) > 0
+
+
 def _check_runtime_requirements(args: argparse.Namespace) -> list[str]:
     errors: list[str] = []
     if not args.workspace.exists():
@@ -217,6 +236,18 @@ def main() -> int:
             if not args.skip_missing_scenes:
                 print("Hint: pass --skip-missing-scenes to continue remaining keys.", flush=True)
                 return 2
+            continue
+
+        # Cheap preflight: Peiqi's load_task_json_sim_parameters raises FATAL
+        # ERROR on null/empty reference_trajectory. Skip those keys here so we
+        # don't waste ~10 min of Docker+Isaac warmup per scene only to crash.
+        if not _has_reference_trajectory(args.tasks_dir, key):
+            reason = "skip_null_reference_trajectory"
+            with open(summary_path, "a", encoding="utf-8") as f:
+                f.write(f"{key}\t3\t0.0\t0\t{reason}\n")
+            print(f"{key}: exit=3, semantic_ok=False, reason={reason}", flush=True)
+            print("RUN_FAIL", flush=True)
+            any_fail = True
             continue
         try:
             exit_code, elapsed, semantic_ok, reason = run_one(args, key, logs_dir)
