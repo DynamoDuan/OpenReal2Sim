@@ -75,6 +75,16 @@ class HeuristicManipulation(BaseSimulator):
       • Every attempt does reset → pre → grasp → close → lift → check;
       • Early stops when any env succeeds; then re-exec for logging.
     """
+
+    # benchmark/pipeline/execution/grasp_replay.py calls ``manip.render_off()``
+    # as a context manager to skip rendering during bulk settle loops for speed.
+    # The optimisation isn't carried into this class — provide a no-op shim so
+    # correctness is preserved (just no render-suppression speedup).
+    from contextlib import contextmanager as _contextmanager
+    @_contextmanager
+    def render_off(self):
+        yield
+
     def __init__(self, sim, scene, sim_cfgs: dict, args, out_dir: Path, img_folder: str, data_dir: Path, num_trials: int, grasp_num: int, robot: str, goal_offset: float, save_interval: int, decimation: int = 1, grasps_use: int = 50, grasp_delta: float = -0.003):
         robot_pose = torch.tensor(
             sim_cfgs["robot_cfg"]["robot_pose"],

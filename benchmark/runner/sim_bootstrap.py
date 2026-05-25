@@ -119,6 +119,11 @@ def bootstrap_manip_stack(
     else:
         print("    [LAUNCHER 2] env.reset() — scene + managers to episode defaults", flush=True)
 
+    # Route the HDF5 episode cache to /tmp because the workspace's `h5py/` dir
+    # has perms `drwxr-sr-x root:junsookim` (legacy root-Docker write); our
+    # --user $UID:$GID container can't mkdir inside it.
+    import os as _os
+    _h5_root = _os.environ.get("OPENREAL2SIM_H5_DIR", "/tmp/openreal2sim_h5")
     manip = HeuristicManipulation(
         sim,
         scene,
@@ -126,7 +131,7 @@ def bootstrap_manip_stack(
         args=argparse.Namespace(headless=True),
         out_dir=Path("output"),
         img_folder=key,
-        data_dir=Path("h5py") / key,
+        data_dir=Path(_h5_root) / key,
         num_trials=heuristic_cfg.num_trials,
         grasp_num=heuristic_cfg.grasp_num,
         robot=heuristic_cfg.robot,
@@ -155,12 +160,17 @@ def bootstrap_manip_stack(
 
     robot_pose_list = None
     if task_config is not None:
-        if "reference_trajectory" in task_config and len(task_config["reference_trajectory"]) > 0:
-            robot_pose_list = task_config["reference_trajectory"][0].get("robot_pose")
-        elif "robot" in task_config and "robot_cfg" in task_config["robot"]:
-            robot_pose_list = task_config["robot"]["robot_cfg"].get("robot_pose")
-        elif "robot" in task_config and "initial_pose" in task_config["robot"]:
-            robot_pose_list = task_config["robot"]["initial_pose"]
+        # Some task.json files set ``reference_trajectory: null`` explicitly,
+        # so ``in`` would be True and ``len(None)`` would crash. Use truthiness
+        # via ``.get(...) or []`` to handle both missing and null.
+        ref_traj = task_config.get("reference_trajectory") or []
+        robot_block = task_config.get("robot") or {}
+        if len(ref_traj) > 0 and isinstance(ref_traj[0], dict):
+            robot_pose_list = ref_traj[0].get("robot_pose")
+        elif isinstance(robot_block, dict) and "robot_cfg" in robot_block:
+            robot_pose_list = (robot_block.get("robot_cfg") or {}).get("robot_pose")
+        elif isinstance(robot_block, dict) and "initial_pose" in robot_block:
+            robot_pose_list = robot_block.get("initial_pose")
 
     if robot_pose_list is None:
         if full_progress:

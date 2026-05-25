@@ -104,6 +104,7 @@ def _check_runtime_requirements(args: argparse.Namespace) -> list[str]:
 def run_one(args: argparse.Namespace, key: str, logs_dir: Path) -> tuple[int, float, bool, str]:
     log_path = logs_dir / f"{key}.log"
     headless_flag = "--non-headless" if args.non_headless else "--headless"
+    import os as _os
     cmd = [
         "docker",
         "run",
@@ -114,6 +115,18 @@ def run_one(args: argparse.Namespace, key: str, logs_dir: Path) -> tuple[int, fl
         "host",
         "--ipc",
         "host",
+        # Run as the current user so output files are writable by the host.
+        "--user",
+        f"{_os.getuid()}:{_os.getgid()}",
+        # HOME=/ for unknown UID → Warp/Isaac fail to mkdir /.cache. Point at /tmp.
+        "-e", "HOME=/tmp",
+        "-e", "WARP_CACHE_PATH=/tmp/.cache/warp",
+        "-e", "XDG_CACHE_HOME=/tmp/.cache",
+        # Unbuffered Python so we actually see *where* a run silently exits.
+        "-e", "PYTHONUNBUFFERED=1",
+        # Let sim_bootstrap.load_task_config fall back to /app/tasks/<key>/task.json
+        # (default OK_TASK_ONLY=1 only looks in /app/ok_task which we don't mount).
+        "-e", "OK_TASK_ONLY=0",
         "-e",
         "OMNI_KIT_ACCEPT_EULA=YES",
         "-e",
