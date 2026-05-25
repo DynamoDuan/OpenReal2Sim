@@ -50,11 +50,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vlm-url", type=str, default="http://localhost:5000")
     parser.add_argument("--output-tag", type=str, required=True)
     parser.add_argument(
-        "--non-headless",
-        action="store_true",
-        help="Run benchmark with GUI rendering enabled instead of forced headless mode.",
-    )
-    parser.add_argument(
         "--skip-missing-scenes",
         action="store_true",
         help="Skip keys that do not have outputs/<key>/simulation/scene.json instead of failing preflight.",
@@ -103,7 +98,6 @@ def _check_runtime_requirements(args: argparse.Namespace) -> list[str]:
 
 def run_one(args: argparse.Namespace, key: str, logs_dir: Path) -> tuple[int, float, bool, str]:
     log_path = logs_dir / f"{key}.log"
-    headless_flag = "--non-headless" if args.non_headless else "--headless"
     import os as _os
     cmd = [
         "docker",
@@ -154,9 +148,9 @@ def run_one(args: argparse.Namespace, key: str, logs_dir: Path) -> tuple[int, fl
         "-lc",
         (
             "python benchmark/run_benchmark.py "
-            f"--task simple_pick_place --key {shlex.quote(key)} "
+            f"--key {shlex.quote(key)} "
             f"--vlm-url {shlex.quote(args.vlm_url)} "
-            f"--device cuda:0 {headless_flag} --enable_cameras "
+            f"--device cuda:0 "
             f"--output-tag {shlex.quote(args.output_tag)}"
         ),
     ]
