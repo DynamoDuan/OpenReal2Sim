@@ -65,7 +65,7 @@ def run(
     action_recognition_frequency: int = 1,
     action_recognition_debug: bool = False,
     closed_loop_placement: bool = False,
-    closed_loop_max_steps: int = 8,
+    closed_loop_max_steps: int = 6,
     closed_loop_grid_n: int = 8,
     closed_loop_connectivity: int = 4,
     floating_at_settle: bool = False,

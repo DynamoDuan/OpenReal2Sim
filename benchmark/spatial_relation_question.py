@@ -58,7 +58,7 @@ def run_spatial_relation_question(pipeline: Any, scene: Any, camera_name: str = 
         f"Question: {q.question}\n\n"
         "Choose one option that best matches the relation in the image.\n"
         f"{choices_text}\n\n"
-        "Return exactly one line in this format:\n"
+        "Your final answer must be on the last line in this format:\n"
         "Answer: <A|B|C|D|E|F>\n"
         "Example: Answer: C"
     )

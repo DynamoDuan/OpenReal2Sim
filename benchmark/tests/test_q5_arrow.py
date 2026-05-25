@@ -36,6 +36,9 @@ sys.modules.setdefault("isaaclab.utils.math", _islab_math)
 from benchmark.pipeline.questions.forward_dynamics.question import (
     _get_finger_endpoints_world,
     _draw_motion_arrow_on_rgb,
+    _normalize_arrow_dpx,
+    _fd_arrow_min_len_px,
+    _fd_arrow_target_len_px,
     DIR_NAMES,
 )
 
@@ -280,6 +283,38 @@ def test_draw_arrow_yellow_anchor_pixels():
     out = _draw_motion_arrow_on_rgb(pl, img, "forward")
     yellow_mask = (out[:, :, 0] > 200) & (out[:, :, 1] > 200) & (out[:, :, 2] < 50)
     assert yellow_mask.sum() > 0, "No yellow arrow pixels found"
+
+
+def test_normalize_arrow_dpx_enforces_minimum():
+    target = _fd_arrow_target_len_px(480, 640)
+    min_len = _fd_arrow_min_len_px(480, 640, target)
+    dpx = _normalize_arrow_dpx(np.array([2.0, 3.0]), target_len=target, min_len=min_len)
+    assert float(np.linalg.norm(dpx)) >= min_len - 1e-6
+
+
+def test_draw_arrow_lengthens_short_goal_px():
+    pl = _make_pipeline()
+    img = _blank_rgb(480, 640)
+    anchor = np.array([320.0, 240.0])
+    goal = anchor + np.array([4.0, 3.0])
+    out_short = _draw_motion_arrow_on_rgb(
+        pl,
+        img,
+        "forward",
+        anchor_px=anchor,
+        tip_world=np.array([0.0, 0.0, 0.5]),
+        goal_px=goal,
+    )
+    out_long = _draw_motion_arrow_on_rgb(
+        pl,
+        img,
+        "forward",
+        anchor_px=anchor,
+        tip_world=np.array([0.0, 0.0, 0.5]),
+        goal_px=anchor + np.array([120.0, 0.0]),
+    )
+    yellow = lambda arr: (arr[:, :, 0] > 200) & (arr[:, :, 1] > 200) & (arr[:, :, 2] < 50)
+    assert yellow(out_short).sum() >= yellow(out_long).sum() * 0.25
 
 
 def test_draw_arrow_fallback_no_fingers():

@@ -14,8 +14,8 @@ action_recognition_frequency: 1   # fire Q4 every N settle nodes
 
 # Placement mode
 closed_loop_placement: false
-closed_loop_max_steps: 8
-closed_loop_grid_n: 10
+closed_loop_max_steps: 6
+closed_loop_grid_n: 8
 closed_loop_connectivity: 4
 floating_at_settle: false
 

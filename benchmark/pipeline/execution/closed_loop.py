@@ -40,7 +40,7 @@ class ClosedLoopConfig:
     grid_n: int = 8
     connectivity: int = 4  # 2D grid: 4-neighbor only (no diagonals)
     planar_xy_only: bool = True  # neighbor steps: move in table XY, keep carry height
-    max_steps: int = 12
+    max_steps: int = 6
     settle_steps: int = 15
     move_wait_steps: int = 6
     wait_after_putdown_steps: int = 10
@@ -68,8 +68,7 @@ class ClosedLoopConfig:
 
 
 def _rotate_quat_around_approach(quat_wxyz: np.ndarray, delta_deg: float) -> np.ndarray:
-    """Rotate EE quaternion by delta_deg around its local Z axis (finger extension / approach axis).
-    CW when viewed from above = negative delta."""
+    """Rotate EE quaternion by delta_deg around its local Z axis (approach / finger axis)."""
     from scipy.spatial.transform import Rotation as ScipyR
     w, x, y, z = quat_wxyz
     rot = ScipyR.from_quat([x, y, z, w])
@@ -1036,7 +1035,7 @@ IMPORTANT rules before releasing:
 - Only release when the object is clearly on the other side of the screen compared to where it started.
 - {_CLOSED_LOOP_FOV_HINT}
 
-Return JSON only:
+Your final answer must be a JSON object on the last line in this format:
 {{"release": true or false, "reason": "<one sentence>"}}"""
 
         release_response = pipeline._query_vlm(query_image, release_prompt, use_history=False)
@@ -1118,11 +1117,11 @@ Images ({panel_desc}): initial scene, grasping (gripper closed on object), curre
 Task: {task_description}
 
 Compare the object orientation in **grasping** vs **current**. Should the robot wrist rotate
-to progress the task (e.g. counter-clockwise / clockwise rotation)?
-CW = clockwise when viewed from above (camera), CCW = counterclockwise, no = no rotation needed.
+to progress the task?
+CW = clockwise in the **camera image**, CCW = counterclockwise in the camera image, no = no rotation needed.
 - {_CLOSED_LOOP_FOV_HINT}
 
-Return JSON only:
+Your final answer must be a JSON object on the last line in this format:
 {{"rotation": "CW" or "CCW" or "no", "reason": "<one sentence>"}}"""
 
                 rotation_response = pipeline._query_vlm(rotation_query_img, rotation_prompt, use_history=False)
@@ -1130,18 +1129,66 @@ Return JSON only:
                 print(f"  [ClosedLoop step {step_idx}] wrist_rotation={rotation_decision}")
 
                 if rotation_decision in ("CW", "CCW"):
+                    from benchmark.pipeline.questions.action_recognition import (
+                        wrist_delta_deg_for_screen_rotation,
+                    )
+
                     pipeline.last_wrist_rotation_decision = rotation_decision
-                    delta = -cfg.wrist_rotation_deg if rotation_decision == "CW" else cfg.wrist_rotation_deg
                     cur_quat_np = ee_quat_current[0].cpu().numpy()
+                    ee_pos_now = np.asarray(pipeline.get_ee_pose()[0], dtype=np.float64).flatten()[:3]
+                    screen_cw = rotation_decision == "CW"
+                    delta, positive_is_cw = wrist_delta_deg_for_screen_rotation(
+                        pipeline,
+                        ee_pos_now,
+                        cur_quat_np,
+                        screen_cw=screen_cw,
+                        magnitude_deg=cfg.wrist_rotation_deg,
+                    )
+                    if positive_is_cw is not None:
+                        print(
+                            f"  [ClosedLoop step {step_idx}] wrist delta={delta:+.1f}° "
+                            f"(screen {rotation_decision}, world-Z +approach→"
+                            f"{'CW' if positive_is_cw else 'CCW'})",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"  [ClosedLoop step {step_idx}] wrist delta={delta:+.1f}° "
+                            f"(screen {rotation_decision}, camera fallback)",
+                            flush=True,
+                        )
                     new_quat_np = _rotate_quat_around_approach(cur_quat_np, delta)
                     ee_quat_current = torch.tensor(new_quat_np, dtype=torch.float32, device=device).unsqueeze(0)
-                    ee_pos_now = np.asarray(pipeline.get_ee_pose()[0], dtype=np.float64).flatten()[:3]
                     _move_world(ee_pos_now, f"wrist_{rotation_decision}", gripper_open=False, wait_steps=cfg.move_wait_steps)
                     wrist_rotated = True
                     post_rot_snap = capture_settle_snapshot(pipeline)
                     if post_rot_snap is not None:
                         prev_snap = post_rot_snap
                         _record_snap(f"wrist_{rotation_decision}_s{step_idx}", post_rot_snap)
+                    if cfg.action_recognition_at_settle and cur_snap is not None and post_rot_snap is not None:
+                        from benchmark.pipeline.schedule.at_settle import (
+                            run_ar_from_snaps as _run_wrist_ar,
+                            _register_ar_pair as _register_wrist_ar_pair,
+                        )
+
+                        _wrist_phase = f"wrist_{rotation_decision}_s{step_idx}"
+                        if _run_wrist_ar(
+                            pipeline,
+                            cur_snap,
+                            post_rot_snap,
+                            move_phase=_wrist_phase,
+                            step_idx=step_idx,
+                            pair_gap_substeps=0,
+                            debug=cfg.action_recognition_debug,
+                        ):
+                            _register_wrist_ar_pair(
+                                used_ar_pairs, cur_snap, post_rot_snap, used_ar_before_ids,
+                            )
+                            print(
+                                f"  [ClosedLoop step {step_idx}] Q4 rotation AR "
+                                f"({_wrist_phase})",
+                                flush=True,
+                            )
                     com_uv = _sync_current_tile_from_com()
                     if com_uv is not None:
                         print(f"  [ClosedLoop] post-rotation tile={current_tile}")
@@ -1177,7 +1224,7 @@ You may ONLY move to one of these neighbors (green) or stay: {legal_str}{history
 
 A magenta cross shows where the object's center of mass projects onto the ground in the camera view.
 
-Return JSON only:
+Your final answer must be a JSON object on the last line in this format:
 {{
   "move": "<tile label or stay>",
   "done": false,
@@ -1236,7 +1283,7 @@ Task: {task_description}
 
 Which dot (0={_color_names[0]}, 1={_color_names[1]}, 2={_color_names[2]}, 3={_color_names[3]}) should the object be placed at?
 - {_CLOSED_LOOP_FOV_HINT}
-Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
+Your final answer must be a JSON object on the last line in this format: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
         kp_response = pipeline._query_vlm(tile_annotated, kp_prompt, use_history=False)
         kp_idx = 0
         try:

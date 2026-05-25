@@ -268,8 +268,8 @@ def _ar_translation_prompt(task_desc: str) -> str:
         "Image 2 (AFTER): the scene after the same motion step.\n\n"
         "Which arrow COLOR on Image 1 (BEFORE) best matches the direction "
         "the gripper tip actually moved from BEFORE to AFTER?\n\n"
-        f"Reply with exactly one color: {colors}.\n"
-        "Return exactly one line:\nAnswer: <color>\nExample: Answer: blue"
+        f"Reply with one of these colors: {colors}.\n"
+        "Your final answer must be on the last line in the format:\nAnswer: <color>\nExample: Answer: blue"
     )
 
 
@@ -289,8 +289,8 @@ def _ar_rotation_prompt(task_desc: str) -> str:
         "Which COLOR on Image 1 (BEFORE) best matches how the gripper actually "
         "moved from BEFORE to AFTER? Pick the matching arc if it rotated; pick "
         "a straight arrow only if it translated without rotating.\n\n"
-        f"Reply with exactly one color: {colors}.\n"
-        "Return exactly one line:\nAnswer: <color>\nExample: Answer: blue"
+        f"Reply with one of these colors: {colors}.\n"
+        "Your final answer must be on the last line in the format:\nAnswer: <color>\nExample: Answer: blue"
     )
 
 
@@ -374,9 +374,8 @@ def _rotation_delta_signed_deg(
         return angle_deg, True, np.array([0.0, 0.0, 1.0])
     axis /= axis_norm
 
-    # Fallback: world-Z heuristic (only correct for top-down cameras).
-    # Use _gt_cw_camera_frame to get the true value when pipeline is available.
-    gt_cw_fallback = float(axis[2]) < 0.0
+    # World-Z heuristic: axis with negative world Z → positive angle is CW on screen.
+    gt_cw_fallback = _gt_cw_world_z(axis)
     return angle_deg, gt_cw_fallback, axis.copy()
 
 
@@ -413,17 +412,17 @@ def _gt_cw_on_screen_from_quats(
     pipeline: Any,
 ) -> Tuple[Optional[bool], str]:
     """
-    Screen CW/CCW from the measured R_delta axis + signed angle + camera pose.
+    Screen CW/CCW from measured R_delta axis + signed angle (world-Z heuristic).
 
-    ``positive rotation about axis`` appears CW on screen when the axis,
-    projected into the camera frame, points into the image plane (OpenGL -Z).
+    ``positive rotation about axis`` appears CW when the rotation axis has
+    negative world Z (``axis[2] < 0``).
     """
     detail = explain_rotation_gt_cw(
         quat_before_wxyz, quat_after_wxyz, pivot_world, pipeline
     )
     if detail.get("skip_reason"):
         return None, str(detail["skip_reason"])
-    return bool(detail["gt_cw"]), "camera_axis"
+    return bool(detail["gt_cw"]), "world_z"
 
 
 def explain_rotation_gt_cw(
@@ -433,7 +432,7 @@ def explain_rotation_gt_cw(
     pipeline: Any,
 ) -> dict:
     """
-    Full numeric breakdown for rotation Q4 GT (R_delta axis + camera projection).
+    Full numeric breakdown for rotation Q4 GT (R_delta axis + world-Z heuristic).
 
     Returns keys: rot_deg, axis_world, signed_deg, axis_cam, axis_cam_z,
     positive_is_cw, gt_cw, gt_label, world_z_heuristic_cw, skip_reason.
@@ -465,26 +464,34 @@ def explain_rotation_gt_cw(
     out["signed_deg"] = round(float(np.degrees(signed)), 2)
 
     pivot = np.asarray(pivot_world, dtype=np.float64).reshape(3)
-    try:
-        p0_cam = pipeline._world_to_camera(pivot)  # noqa: SLF001
-        p1_cam = pipeline._world_to_camera(pivot + axis * 0.1)  # noqa: SLF001
-        axis_cam = np.asarray(p1_cam - p0_cam, dtype=np.float64).reshape(3)
-        out["axis_cam"] = [round(float(v), 4) for v in axis_cam]
-        out["axis_cam_z"] = round(float(axis_cam[2]), 4)
-    except Exception:  # noqa: BLE001
-        out["skip_reason"] = "no_camera"
-        return out
+    if pipeline is not None:
+        try:
+            p0_cam = pipeline._world_to_camera(pivot)  # noqa: SLF001
+            p1_cam = pipeline._world_to_camera(pivot + axis * 0.1)  # noqa: SLF001
+            axis_cam = np.asarray(p1_cam - p0_cam, dtype=np.float64).reshape(3)
+            out["axis_cam"] = [round(float(v), 4) for v in axis_cam]
+            out["axis_cam_z"] = round(float(axis_cam[2]), 4)
+        except Exception:  # noqa: BLE001
+            pass
 
-    positive_is_cw = _gt_cw_camera_frame(axis, pivot, pipeline)
-    if positive_is_cw is None:
-        out["skip_reason"] = "no_camera"
-        return out
-
+    positive_is_cw = bool(world_z_heur)
     gt_cw = bool((signed > 0.0) == positive_is_cw)
-    out["positive_is_cw"] = bool(positive_is_cw)
+    out["positive_is_cw"] = positive_is_cw
     out["gt_cw"] = gt_cw
     out["gt_label"] = "CW" if gt_cw else "CCW"
     return out
+
+
+def _gt_cw_world_z(axis_world: np.ndarray) -> bool:
+    """
+    World-Z CW/CCW heuristic for rotation about ``axis_world``.
+
+    When the axis has negative world Z (``axis[2] < 0``), positive rotation
+    about that axis is treated as clockwise on screen.
+    """
+    axis = np.asarray(axis_world, dtype=np.float64).reshape(3)
+    axis = axis / (float(np.linalg.norm(axis)) + 1e-12)
+    return bool(float(axis[2]) < 0.0)
 
 
 def _gt_cw_camera_frame(
@@ -493,12 +500,8 @@ def _gt_cw_camera_frame(
     pipeline: Any,
 ) -> Optional[bool]:
     """
-    Determine CW/CCW in the image by projecting the rotation axis to camera frame.
-
-    Camera frame uses OpenGL convention (looks along -Z_cam).  An axis whose
-    camera-frame z-component is negative points INTO the screen (away from camera),
-    which by the right-hand rule produces a CW rotation when viewed on screen
-    (y-down image convention).
+    Legacy camera-frame CW/CCW (OpenGL projection). Kept for tests/debug only;
+    production GT and wrist execution use ``_gt_cw_world_z``.
     """
     try:
         pos = np.asarray(ee_pos, dtype=np.float64)
@@ -506,10 +509,34 @@ def _gt_cw_camera_frame(
         p0_cam = pipeline._world_to_camera(pos)           # noqa: SLF001
         p1_cam = pipeline._world_to_camera(pos + ax * 0.1)  # noqa: SLF001
         axis_cam = p1_cam - p0_cam
-        # axis_cam[2] < 0 → axis points into screen → CW in image (y-down)
         return bool(float(axis_cam[2]) < 0.0)
     except Exception:  # noqa: BLE001
         return None
+
+
+def wrist_delta_deg_for_screen_rotation(
+    pipeline: Any,
+    ee_pos: np.ndarray,
+    ee_quat_wxyz: np.ndarray,
+    screen_cw: bool,
+    magnitude_deg: float,
+) -> Tuple[float, Optional[bool]]:
+    """
+    Map VLM CW/CCW to signed delta about the approach axis (world-Z heuristic).
+
+    Positive rotation about the approach axis is CW when ``approach[2] < 0``
+    in world frame (``positive_is_cw``). ``pipeline`` / ``ee_pos`` are unused
+    but kept for call-site compatibility.
+    """
+    del pipeline, ee_pos
+    mag = abs(float(magnitude_deg))
+    approach = _approach_axis_world(np.asarray(ee_quat_wxyz, dtype=np.float64))
+    positive_is_cw = _gt_cw_world_z(approach)
+    if screen_cw:
+        delta = mag if positive_is_cw else -mag
+    else:
+        delta = -mag if positive_is_cw else mag
+    return delta, positive_is_cw
 
 
 def _parse_task_rotation_command(task_description: str) -> Optional[bool]:
@@ -833,7 +860,7 @@ def _emit_rotation_mcq(
         return False
 
     cmd_cw = _resolve_gt_cw_from_command(pipeline, move_phase)
-    gt_cw_source = "command" if cmd_cw is not None else "camera_axis"
+    gt_cw_source = "command" if cmd_cw is not None else "world_z"
     if cmd_cw is not None:
         gt_cw = cmd_cw
     pivot = (

@@ -636,7 +636,8 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
             "All four are possible placements, but only one is best. Choose the "
             "BEST grasp: the gripper that is on the object with its jaws oriented to "
             "close across it (not off the object, not rotated the wrong way).\n"
-            f"Answer with the color name ({' / '.join(color_names)}).\n\nAnswer:"
+            f"Answer with the color name ({' / '.join(color_names)}).\n"
+            f"Your final answer must be on the last line in the format: Answer: <color name>\nExample: Answer: {color_names[0] if color_names else 'red'}"
         )
 
         vlm_image = annotated.copy()
@@ -724,7 +725,7 @@ Task: {task_description}
 RED points P[i] are candidate contact / placement points on the object.
 Which index should be placed on the table goal?
 
-Return JSON only: {{"function_keypoint": 0}}"""
+Your final answer must be a JSON object on the last line in this format: {{"function_keypoint": 0}}"""
 
         response = self._query_vlm(annotated, prompt)
         idx = int(self._extract_json_field(response, "function_keypoint", "0"))

@@ -97,12 +97,8 @@ def resolve_placement_criterion(
 
 
 def predicates_as_dict(p: FourPredicates) -> Dict[str, bool]:
-    """Human-readable predicate names (legacy short keys kept for compatibility)."""
+    """Four independent placement checks (canonical keys only)."""
     return {
-        "moved_right_from_initial": p.right_to_initial,
-        "on_right_side_of_table": p.right_part_of_table,
-        "moved_left_from_initial": p.left_to_initial,
-        "on_left_side_of_table": p.left_part_of_table,
         "right_to_initial": p.right_to_initial,
         "right_part_of_table": p.right_part_of_table,
         "left_to_initial": p.left_to_initial,

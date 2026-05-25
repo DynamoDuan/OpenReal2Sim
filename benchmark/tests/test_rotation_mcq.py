@@ -30,6 +30,7 @@ from benchmark.pipeline.questions.action_recognition import (
     _rotation_mcq_allowed,
     _resolve_gt_cw_from_command,
     _rotation_delta_signed_deg,
+    wrist_delta_deg_for_screen_rotation,
     Q4_ARROW_COLOR_NAMES,
 )
 
@@ -220,8 +221,8 @@ class TestRotationCommandResolution:
         pl.last_wrist_rotation_decision = "CCW"
         assert _resolve_gt_cw_from_command(pl, "closed_loop_settle_0") is False
 
-    def test_gt_cw_from_delta_uses_camera_and_axis(self):
-        """+45° about world +Z is CCW on a top-down camera."""
+    def test_gt_cw_from_delta_uses_world_z_and_axis(self):
+        """+45° about world +Z is CCW under world-Z heuristic."""
         ee_pos = np.array([0.5, 0.0, 0.30])
         q_b = np.array([1.0, 0.0, 0.0, 0.0])
         q_xyzw = Rotation.from_euler("z", 45, degrees=True).as_quat()
@@ -232,11 +233,11 @@ class TestRotationCommandResolution:
             fx=500, fy=500, cx=320, cy=240,
         )
         gt, src = _gt_cw_on_screen_from_quats(q_b, q_a, ee_pos, pl)
-        assert src == "camera_axis"
+        assert src == "world_z"
         assert gt is False
 
     def test_scene_00129_synthetic_ccw_wrist(self):
-        """task.json grasp pose + CCW(+45°): camera_axis GT = CCW."""
+        """task.json grasp pose + CCW(-45°): world-Z GT = CCW."""
         import json
         from pathlib import Path
 
@@ -257,12 +258,53 @@ class TestRotationCommandResolution:
         grasp = np.asarray(task["reference_trajectory"][0]["grasp_pose"], dtype=np.float64)
         ee, q_b = grasp[:3], grasp[3:7]
         tip = ee + _approach_axis_world(q_b) * 0.1053
-        q_a = _rotate_quat_around_approach(q_b, +45.0)
+        q_a = _rotate_quat_around_approach(q_b, -45.0)
 
         d = explain_rotation_gt_cw(q_b, q_a, tip, pl)
         assert d["skip_reason"] is None
         assert d["gt_label"] == "CCW"
         assert d["gt_cw"] is False
+
+    def test_wrist_delta_matches_screen_ccw_scene_00129(self):
+        """World-Z delta for CCW should match -45° on scene_00129 grasp pose."""
+        import json
+        from pathlib import Path
+
+        from benchmark.pipeline.execution.closed_loop import _rotate_quat_around_approach
+
+        root = Path(__file__).resolve().parents[2]
+        task = json.loads((root / "tasks" / "scene_00129" / "task.json").read_text())
+        cam = task["camera_info"]
+        pos = np.asarray(cam["camera_position"], dtype=np.float64)
+        wxyz = np.asarray(cam["camera_heading_wxyz"], dtype=np.float64)
+        R = Rotation.from_quat([wxyz[1], wxyz[2], wxyz[3], wxyz[0]]).as_matrix()
+
+        class _PL:
+            def _world_to_camera(self, p_world):
+                return R.T @ (np.asarray(p_world, dtype=np.float64) - pos)
+
+        pl = _PL()
+        grasp = np.asarray(task["reference_trajectory"][0]["grasp_pose"], dtype=np.float64)
+        ee, q_b = grasp[:3], grasp[3:7]
+        tip = ee + _approach_axis_world(q_b) * 0.1053
+
+        delta, positive_is_cw = wrist_delta_deg_for_screen_rotation(
+            pl, ee, q_b, screen_cw=False, magnitude_deg=45.0,
+        )
+        assert positive_is_cw is True
+        assert delta == -45.0
+        q_a = _rotate_quat_around_approach(q_b, delta)
+        d = explain_rotation_gt_cw(q_b, q_a, tip, pl)
+        assert d["gt_label"] == "CCW"
+
+        delta_cw, _ = wrist_delta_deg_for_screen_rotation(
+            pl, ee, q_b, screen_cw=True, magnitude_deg=45.0,
+        )
+        assert delta_cw == 45.0
+        d_cw = explain_rotation_gt_cw(
+            q_b, _rotate_quat_around_approach(q_b, delta_cw), tip, pl,
+        )
+        assert d_cw["gt_label"] == "CW"
 
 
 # ---------------------------------------------------------------------------

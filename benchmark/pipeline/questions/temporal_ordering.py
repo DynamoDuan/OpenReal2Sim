@@ -315,7 +315,7 @@ def run_temporal_ordering_question(
         task_blurb
         + "\n\nWhich option (A, B, C, or D) is the **correct** chronological order?\n"
         + "\n".join(opt_labels)
-        + "\n\nReply with a single letter A, B, C, or D after the word Answer:\n\nAnswer:"
+        + "\n\nYour final answer must be on the last line in the format: Answer: <A|B|C|D>"
     )
 
     try:

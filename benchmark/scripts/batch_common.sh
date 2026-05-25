@@ -50,7 +50,7 @@ batch_build_args() {
     --place-direction "${PLACE_DIRECTION:-right}"
   )
   if [[ "${CLOSED_LOOP:-1}" == "1" ]]; then
-    BENCH_ARGS+=(--closed-loop-placement --closed-loop-grid-n 10 --closed-loop-max-steps 8)
+    BENCH_ARGS+=(--closed-loop-placement --closed-loop-grid-n 8 --closed-loop-max-steps 6)
   fi
   if [[ "${FLOATING_AT_SETTLE:-1}" == "1" ]]; then
     BENCH_ARGS+=(--floating-at-settle)

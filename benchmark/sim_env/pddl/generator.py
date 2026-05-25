@@ -52,11 +52,12 @@ class PDDLGenerator:
 
         # Rotation predicates (camera image-plane rotation).
         # Place these early so they aren't masked by translation patterns.
-        r'\brotat\w*\s+clockwise\b': 'RotatedClockwise',
-        r'\brotat\w*\s+counter[\s-]?clockwise\b': 'RotatedCounterclockwise',
-        r'\brotat\w*\s+ccw\b': 'RotatedCounterclockwise',
-        r'\bturn\w*\s+clockwise\b': 'RotatedClockwise',
-        r'\bturn\w*\s+counter[\s-]?clockwise\b': 'RotatedCounterclockwise',
+        # Use .*? so intervening words like "it" or "the object" are skipped.
+        r'\brotat\w*.*?counter[\s-]?clockwise\b': 'RotatedCounterclockwise',
+        r'\brotat\w*.*?ccw\b': 'RotatedCounterclockwise',
+        r'\brotat\w*.*?clockwise\b': 'RotatedClockwise',
+        r'\bturn\w*.*?counter[\s-]?clockwise\b': 'RotatedCounterclockwise',
+        r'\bturn\w*.*?clockwise\b': 'RotatedClockwise',
 
         # Generic pick-and-place (no direction) — for cases where the trajectory
         # has no meaningful horizontal displacement; the object is picked up
@@ -75,16 +76,36 @@ class PDDLGenerator:
         r'(?:to\s+the\s+)?right\s+(?:and\s+)?(?:further|farther)\s+(?:away\s+)?from\s+(?:the\s+)?camera': 'BackRightOf',
         r'(?:closer|nearer)\s+to\s+(?:the\s+)?camera': 'InFrontOf',
         r'(?:further|farther)\s+(?:away\s+)?from\s+(?:the\s+)?camera': 'Behind',
+        # "front-left / back-right" shorthand diagonal patterns
+        r'front[\s-]?left': 'FrontLeftOf',
+        r'front[\s-]?right': 'FrontRightOf',
+        r'back[\s-]?left': 'BackLeftOf',
+        r'back[\s-]?right': 'BackRightOf',
+        # "to the left/right of [object]" — multi-object relative.
+        # MUST come before the plain camera-relative patterns below, because
+        # `place it to the left\b` word boundary fires even inside
+        # "place it to the left of the perfume".
+        r'to\s+the\s+left\s+of\s+(?:the\s+)?(\w+)': 'LeftOf',
+        r'to\s+the\s+right\s+of\s+(?:the\s+)?(\w+)': 'RightOf',
         # "to the left" / "to the right" without "on the" — natural English variant
         r'(?:placing|place)\s+(?:it\s+)?to\s+the\s+left\b': 'LeftOf',
         r'(?:placing|place)\s+(?:it\s+)?to\s+the\s+right\b': 'RightOf',
+        # plain "move/place to the left/right" (no "placing" verb)
+        r'\bto\s+the\s+left\s+of\s+(?:the\s+)?camera\b': 'LeftOf',
+        r'\bto\s+the\s+right\s+of\s+(?:the\s+)?camera\b': 'RightOf',
+        r'\bin\s+front\s+of\s+(?:the\s+)?camera\b': 'InFrontOf',
+        r'\bbehind\b': 'Behind',
+        r'\bin\s+front\b': 'InFrontOf',
 
         # 相对距离
-        r'near\s+(\w+)': 'Near',
-        r'nearer\s+to\s+(\w+)': 'CloserTo',
-        r'closer\s+to\s+(\w+)': 'CloserTo',
-        r'further?\s+away\s+from\s+(\w+)': 'FarFrom',
-        r'far\s+away\s+from\s+(\w+)': 'FarFrom',
+        r'near\s+(?:the\s+)?(\w+)': 'Near',
+        r'nearer\s+to\s+(?:the\s+)?(\w+)': 'CloserTo',
+        r'closer\s+to\s+(?:the\s+)?(\w+)': 'CloserTo',
+        r'further\s+from\s+(?:the\s+)?(\w+)': 'FarFrom',
+        r'further?\s+away\s+from\s+(?:the\s+)?(\w+)': 'FarFrom',
+        r'far\s+away\s+from\s+(?:the\s+)?(\w+)': 'FarFrom',
+        r'farther\s+from\s+(?:the\s+)?(\w+)': 'FarFrom',
+        r'on\s+top\s+of\s+(?:the\s+)?(\w+(?:_\w+)*)': 'OnTopOf',
 
         # 复杂关系
         r'between\s+(\w+)\s+and\s+(\w+)': 'Between',
@@ -268,6 +289,18 @@ class PDDLGenerator:
                 elif predicate == 'PickedAndPlaced':
                     # Unary predicate — no target object needed
                     result['obj'] = 'object_00'
+
+                elif predicate in ('LeftOf', 'RightOf'):
+                    result['obj'] = 'object_00'
+                    # capture group 1 is the ref-object name (if matched by multi-obj pattern)
+                    if match.lastindex and match.lastindex >= 1 and match.group(1):
+                        ref = match.group(1).lower().strip()
+                        if ref in ('camera', 'the', 'it'):
+                            result['target'] = 'table_center'
+                        else:
+                            result['target'] = self._normalize_object_name(ref)
+                    else:
+                        result['target'] = 'table_center'
 
                 else:
                     # 默认方向谓词

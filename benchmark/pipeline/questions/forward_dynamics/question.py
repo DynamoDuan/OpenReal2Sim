@@ -74,6 +74,59 @@ DIR_BASE_VEC_DIAG: Dict[str, np.ndarray] = {
     "dir_315": np.array([ _S2H, -_S2H, 0.0], dtype=np.float64),
 }
 
+# Q5 motion arrow styling (image-space; scales with frame size).
+_FD_ARROW_LEN_FRAC = 0.14
+_FD_ARROW_MIN_LEN_FRAC = 0.08
+_FD_ARROW_THICKNESS = 6
+_FD_ARROW_TIP_LENGTH = 0.34
+
+
+def _fd_arrow_target_len_px(h: int, w: int, arrow_len_px: Optional[int] = None) -> float:
+    """Nominal arrow length in pixels (long enough to read on typical camera frames)."""
+    if arrow_len_px is not None and int(arrow_len_px) > 0:
+        return float(arrow_len_px)
+    return max(110.0, float(min(h, w)) * _FD_ARROW_LEN_FRAC)
+
+
+def _fd_arrow_min_len_px(h: int, w: int, target_len: float) -> float:
+    return max(56.0, float(min(h, w)) * _FD_ARROW_MIN_LEN_FRAC, target_len * 0.55)
+
+
+def _normalize_arrow_dpx(
+    dpx: np.ndarray,
+    *,
+    target_len: float,
+    min_len: float,
+) -> np.ndarray:
+    norm = float(np.linalg.norm(dpx))
+    if norm < 1e-3:
+        return np.array([0.0, min_len], dtype=np.float64)
+    if norm < min_len:
+        return dpx / norm * min_len
+    return dpx
+
+
+def _draw_fd_highlight_arrow(
+    bgr: np.ndarray,
+    ox: int,
+    oy: int,
+    ex: int,
+    ey: int,
+) -> None:
+    """Yellow arrow with dark halo so it stays visible on bright table/object textures."""
+    thick = _FD_ARROW_THICKNESS
+    tip = _FD_ARROW_TIP_LENGTH
+    cv2.arrowedLine(
+        bgr, (ox, oy), (ex, ey), (0, 0, 0), thick + 4,
+        tipLength=tip, line_type=cv2.LINE_AA,
+    )
+    cv2.arrowedLine(
+        bgr, (ox, oy), (ex, ey), (0, 255, 255), thick,
+        tipLength=tip, line_type=cv2.LINE_AA,
+    )
+    cv2.circle(bgr, (ox, oy), 9, (0, 0, 0), -1, lineType=cv2.LINE_AA)
+    cv2.circle(bgr, (ox, oy), 7, (0, 255, 255), -1, lineType=cv2.LINE_AA)
+
 
 def _letterbox_resize_rgb(
     rgb: np.ndarray,
@@ -461,7 +514,7 @@ def _build_fd_prompt(task_description: str, *, n_options: int = 4) -> str:
         f"Images 2–{n_options + 1} are candidate outcomes labeled **{letters}**.\n"
         "Each candidate is one possible horizontal move from the same starting state.\n\n"
         f"Which panel ({letters}) shows the view **after** moving in the arrow direction?\n"
-        "Return exactly one line:\nAnswer: <A|B|C|D>\nExample: Answer: B"
+        "Your final answer must be on the last line in the format:\nAnswer: <A|B|C|D>\nExample: Answer: B"
     )
 
 
@@ -539,7 +592,7 @@ def _draw_motion_arrow_on_rgb(
     pipeline: Any,
     rgb: np.ndarray,
     dir_name: str,
-    arrow_len_px: int = 80,
+    arrow_len_px: int = 0,
     *,
     dir_vec: Optional[np.ndarray] = None,
     anchor_px: Optional[np.ndarray] = None,
@@ -552,6 +605,9 @@ def _draw_motion_arrow_on_rgb(
     When ``goal_px`` is set, it is the ref-camera pixel of the post-IK GraspGen TCP
     for the selected direction (clone env pose transferred to env0 for projection).
     Otherwise fall back to projecting ``tip_world + d_w * motion_delta_m``.
+
+    Short projected arrows are lengthened to a readable minimum; a dark halo keeps
+    the arrow visible on bright backgrounds.
     """
     from benchmark.pipeline.questions.action_recognition import (  # noqa: PLC0415
         _get_fingertip_world,
@@ -564,6 +620,8 @@ def _draw_motion_arrow_on_rgb(
         img = np.stack([img, img, img], axis=-1)
     h, w = img.shape[:2]
     bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+    target_len = _fd_arrow_target_len_px(h, w, arrow_len_px if arrow_len_px > 0 else None)
+    min_len = _fd_arrow_min_len_px(h, w, target_len)
 
     if dir_vec is not None:
         base_vec = np.asarray(dir_vec, dtype=np.float64).reshape(3)
@@ -597,40 +655,28 @@ def _draw_motion_arrow_on_rgb(
 
     if goal_px is not None:
         dpx = np.asarray(goal_px, dtype=np.float64).reshape(2) - np.array([ox, oy], dtype=np.float64)
-        norm = float(np.linalg.norm(dpx))
-        if norm < 1e-3:
-            dpx = np.array([0.0, float(arrow_len_px)])
+        dpx = _normalize_arrow_dpx(dpx, target_len=target_len, min_len=min_len)
     elif motion_delta_m is not None:
         tip_goal = tip_arr + d_w * float(motion_delta_m)
         goal_px_calc = _project_to_pixel(pipeline, tip_goal)
         if goal_px_calc is not None:
             dpx = np.asarray(goal_px_calc, dtype=np.float64).reshape(2) - np.array([ox, oy], dtype=np.float64)
-            norm = float(np.linalg.norm(dpx))
-            if norm > 1e-3:
-                if norm < 12.0:
-                    dpx = dpx / norm * float(arrow_len_px)
-            else:
-                dpx = np.array([0.0, float(arrow_len_px)])
+            dpx = _normalize_arrow_dpx(dpx, target_len=target_len, min_len=min_len)
         else:
-            dpx = np.array([0.0, float(arrow_len_px)])
+            dpx = np.array([0.0, min_len], dtype=np.float64)
     else:
         tip_goal = tip_arr + d_w * 0.05
         goal_px_calc = _project_to_pixel(pipeline, tip_goal)
         if goal_px_calc is not None:
             dpx = np.asarray(goal_px_calc, dtype=np.float64).reshape(2) - np.array([ox, oy], dtype=np.float64)
-            norm = float(np.linalg.norm(dpx))
-            if norm > 1e-3:
-                dpx = dpx / norm * float(arrow_len_px)
-            else:
-                dpx = np.array([0.0, float(arrow_len_px)])
+            dpx = _normalize_arrow_dpx(dpx, target_len=target_len, min_len=min_len)
         else:
-            dpx = np.array([0.0, float(arrow_len_px)])
+            dpx = np.array([0.0, min_len], dtype=np.float64)
 
     ex = int(np.clip(ox + dpx[0], 5, w - 6))
     ey = int(np.clip(oy + dpx[1], 5, h - 6))
 
-    cv2.arrowedLine(bgr, (ox, oy), (ex, ey), (0, 255, 255), 4, tipLength=0.28, line_type=cv2.LINE_AA)
-    cv2.circle(bgr, (ox, oy), 6, (0, 255, 255), -1)
+    _draw_fd_highlight_arrow(bgr, ox, oy, ex, ey)
 
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 

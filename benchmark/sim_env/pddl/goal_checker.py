@@ -462,6 +462,24 @@ class PDDLGoalChecker:
                     message=f"RotatedCounterclockwise({obj_name}): {success}"
                 )
 
+            elif predicate == 'PickedAndPlaced':
+                # Object was picked up and placed at the goal position.
+                # Primary criterion: gripper is open (object was released).
+                # Secondary: object not held (not floating mid-air being gripped).
+                # We do NOT require Z≈0 because table heights vary across scenes.
+                obj_name = args[0] if args else 'object_00'
+                gripper_open = not robot_state.get('gripper_closed', True)
+                # Optionally check the object is not currently held
+                not_holding = not self.predicate_checker.check_holding(
+                    obj_name, scene_objects, robot_state
+                ) if robot_state else True
+                success = gripper_open and not_holding
+                return GoalCheckResult(
+                    success=success,
+                    details={predicate: success},
+                    message=f"PickedAndPlaced({obj_name}): gripper_open={gripper_open}, not_holding={not_holding}"
+                )
+
             else:
                 return GoalCheckResult(
                     success=False,

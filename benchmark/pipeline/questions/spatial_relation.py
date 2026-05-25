@@ -99,6 +99,227 @@ def _parse_mcq_letter(response: str, n: int) -> Optional[str]:
     return None
 
 
+_PAIR_PIXEL_TOL_PX = 20.0
+_PAIR_PIXEL_TOL_NORM = 0.04
+
+
+def _normalize_obj_pair(obj1: str, obj2: str) -> Tuple[str, str]:
+    a, b = str(obj1), str(obj2)
+    return (a, b) if a <= b else (b, a)
+
+
+def _spatial_history_records(pipeline: Any) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    for entry in getattr(pipeline, "question_history", []) or []:
+        if entry.get("question_type") != "spatial_relation":
+            continue
+        mode = "screen_half" if entry.get("fallback") else "pair"
+        obj1 = entry.get("obj1")
+        obj2 = entry.get("obj2")
+        records.append(
+            {
+                "mode": mode,
+                "obj1": obj1,
+                "obj2": obj2,
+                "pair": _normalize_obj_pair(obj1, obj2) if obj1 and obj2 else None,
+                "gt_phrase": str(entry.get("ground_truth_phrase") or ""),
+                "question": str(entry.get("question") or "").strip().lower(),
+                "img_dx": entry.get("img_dx"),
+                "img_dy": entry.get("img_dy"),
+            }
+        )
+    return records
+
+
+def _pair_question_too_close(plan: Dict[str, Any], history: List[Dict[str, Any]]) -> bool:
+    """True when the same object pair has nearly the same image-space offset as before."""
+    q = plan["q"]
+    pair = _normalize_obj_pair(q.obj1, q.obj2)
+    dx, dy = plan.get("img_dx"), plan.get("img_dy")
+    img_size = float(max(plan.get("img_size") or 1.0, 1.0))
+
+    for rec in history:
+        if rec.get("mode") != "pair" or rec.get("pair") != pair:
+            continue
+        rdx, rdy = rec.get("img_dx"), rec.get("img_dy")
+        if dx is None or dy is None or rdx is None or rdy is None:
+            continue
+        if abs(float(dx) - float(rdx)) < _PAIR_PIXEL_TOL_PX and abs(float(dy) - float(rdy)) < _PAIR_PIXEL_TOL_PX:
+            return True
+        if (
+            abs(float(dx) - float(rdx)) / img_size < _PAIR_PIXEL_TOL_NORM
+            and abs(float(dy) - float(rdy)) / img_size < _PAIR_PIXEL_TOL_NORM
+        ):
+            return True
+    return False
+
+
+def _screen_half_too_close(obj: str, gt_phrase: str, history: List[Dict[str, Any]]) -> bool:
+    for rec in history:
+        if rec.get("mode") != "screen_half":
+            continue
+        if rec.get("obj1") == obj and rec.get("gt_phrase") == gt_phrase:
+            return True
+    return False
+
+
+def _pair_gt_plan(
+    vqa: SimplePositionVQA,
+    q: Any,
+    vec: Any,
+) -> Optional[Dict[str, Any]]:
+    """Compute GT axis/phrase for an object pair; None when bbox info unavailable."""
+    overlap, img_dx, img_dy, img_size, bbox1, bbox2 = _get_bbox_info(vqa, q.obj1, q.obj2)
+    if img_size is None:
+        return None
+
+    involves_eef = q.obj1 == "end_effector" or q.obj2 == "end_effector"
+    dz_source = None
+    world_dz = None
+    if overlap:
+        if involves_eef:
+            try:
+                z1 = float(vqa._get_object_position(q.obj1)[2])  # noqa: SLF001
+                z2 = float(vqa._get_object_position(q.obj2)[2])  # noqa: SLF001
+                world_dz = z1 - z2
+                dz_source = "world_z"
+            except Exception:  # noqa: BLE001
+                pass
+        elif bbox1 is not None and bbox2 is not None:
+            world_dz = _bbox_ymin_dz(bbox1, bbox2)
+            dz_source = "bbox_ymin"
+
+    correct_x, wrong_x, correct_y, wrong_y, correct_z, wrong_z = _axis_directions(
+        vec, img_dx, img_dy, world_dz
+    )
+
+    if overlap:
+        abs_lr = abs(float(vec[0]))
+        abs_fb = abs(float(vec[2]))
+        abs_ud = abs(world_dz) if world_dz is not None else 0.0
+        gt_axis = min(
+            ("x", abs_lr), ("z", abs_fb), ("y", abs_ud), key=lambda t: t[1]
+        )[0]
+        gt_phrase = {"x": correct_x, "y": correct_y, "z": correct_z}[gt_axis]
+    else:
+        abs_dx = abs(img_dx) / img_size if img_dx is not None else abs(float(vec[0]))
+        abs_dy = abs(img_dy) / img_size if img_dy is not None else abs(float(vec[2]))
+        if abs_dx >= abs_dy:
+            gt_phrase = correct_x
+            gt_axis = "x"
+        else:
+            gt_phrase = correct_z
+            gt_axis = "z"
+
+    return {
+        "q": q,
+        "vec": vec,
+        "overlap": overlap,
+        "img_dx": img_dx,
+        "img_dy": img_dy,
+        "img_size": img_size,
+        "world_dz": world_dz,
+        "dz_source": dz_source,
+        "gt_axis": gt_axis,
+        "gt_phrase": gt_phrase,
+        "wrong_x": wrong_x,
+        "wrong_y": wrong_y,
+        "wrong_z": wrong_z,
+        "bbox1": bbox1,
+        "bbox2": bbox2,
+    }
+
+
+def _emit_spatial_pair_question(
+    pipeline: Any,
+    vqa: SimplePositionVQA,
+    plan: Dict[str, Any],
+    *,
+    phase: str,
+) -> bool:
+    q = plan["q"]
+    gt_phrase = plan["gt_phrase"]
+    gt_axis = plan["gt_axis"]
+    overlap = plan["overlap"]
+    all_phrases = [gt_phrase, plan["wrong_x"], plan["wrong_y"], plan["wrong_z"]]
+    random.shuffle(all_phrases)
+    labels = [chr(ord("A") + i) for i in range(len(all_phrases))]
+    label_to_phrase = dict(zip(labels, all_phrases))
+    lines = [f"{lab}) {phrase}" for lab, phrase in zip(labels, all_phrases)]
+    gt_letter = labels[all_phrases.index(gt_phrase)]
+
+    try:
+        rgb = np.array(pipeline.get_camera_data()["rgb"], copy=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"    [WARN] spatial relation: no rgb ({e})")
+        return False
+
+    prompt = (
+        "You are given a robot-scene RGB image.\n"
+        "Use the camera viewpoint in the image: left/right are screen directions, "
+        "and front means closer to the camera.\n"
+        f"Question: {q.question}\n\n"
+        "Choose the option that BEST describes the spatial relationship visible in the image.\n"
+        + "\n".join(lines)
+        + "\n\nYour final answer must be on the last line in this format:\nAnswer: <A|B|C|D>\nExample: Answer: B"
+    )
+
+    try:
+        response = pipeline._query_vlm(rgb, prompt, use_history=False)  # noqa: SLF001
+    except Exception as e:  # noqa: BLE001
+        print(f"    [WARN] spatial relation VLM failed: {e}")
+        return False
+
+    pred = _parse_mcq_letter(response, len(labels))
+    pred_phrase = label_to_phrase.get(pred) if pred else None
+    ok = pred == gt_letter
+
+    entry: Dict[str, Any] = {
+        "question_type": "spatial_relation",
+        "floating": True,
+        "phase": phase,
+        "question": q.question,
+        "obj1": q.obj1,
+        "obj2": q.obj2,
+        "choices": label_to_phrase,
+        "gt_axis": gt_axis,
+        "masks_overlap": overlap,
+        "img_dx": round(plan["img_dx"], 1) if plan["img_dx"] is not None else None,
+        "img_dy": round(plan["img_dy"], 1) if plan["img_dy"] is not None else None,
+        "world_dz": round(plan["world_dz"], 4) if plan["world_dz"] is not None else None,
+        "dz_source": plan["dz_source"],
+        "ground_truth_letter": gt_letter,
+        "ground_truth_phrase": gt_phrase,
+        "predicted_letter": pred,
+        "predicted_phrase": pred_phrase,
+        "correct": ok,
+        "raw_response": response,
+        "timestamp": time.time(),
+    }
+    pipeline.question_history.append(entry)
+    print(
+        f"    [INFO] spatial ({phase}): overlap={overlap} gt_axis={gt_axis} "
+        f"img_dx={plan['img_dx']} img_dy={plan['img_dy']} world_dz={plan['world_dz']} "
+        f"dz_src={plan['dz_source']} "
+        f"VLM={pred}({pred_phrase}) GT={gt_letter}({gt_phrase}) "
+        f"-> {'ok' if ok else 'miss'}"
+    )
+
+    try:
+        bbox1_raw = plan["bbox1"]
+        bbox2_raw = plan["bbox2"]
+        annotated = _annotate_spatial_image(
+            rgb, q.question, label_to_phrase, gt_letter, pred,
+            overlap, gt_axis, bbox1_raw, bbox2_raw, q.obj1, q.obj2,
+        )
+        step = len([e for e in pipeline.question_history if e["question_type"] == "spatial_relation"])
+        pipeline._save_image(annotated, f"spatial_relation_{phase}_{step:02d}")  # noqa: SLF001
+    except Exception as e:  # noqa: BLE001
+        print(f"    [WARN] spatial relation: could not save annotated image ({e})")
+
+    return ok
+
+
 def _get_bbox_info(
     vqa: SimplePositionVQA, obj1: str, obj2: str
 ) -> Tuple[
@@ -196,9 +417,11 @@ def run_spatial_relation_question(
     phase: str = "settle",
 ) -> bool:
     """
-    Overlap  → binary above/below (2 options). GT from world-frame z.
-    No overlap → 4-choice: GT (most prominent 2D axis) + 3 definitely-wrong distractors
-                 (wrong side of each axis — all guaranteed incorrect).
+    Overlap  → 4-choice with dominant-axis GT.
+    No overlap → 4-choice: GT (most prominent 2D axis) + 3 wrong-axis distractors.
+
+    Skips pair questions when the same object pair has nearly the same pixel offset as
+    an earlier spatial question; falls back to screen-half when no fresh layout is found.
     """
     try:
         try:
@@ -206,218 +429,123 @@ def run_spatial_relation_question(
         except Exception:  # noqa: BLE001
             name_map = {}
         vqa = SimplePositionVQA(scene, camera_name=camera_name, object_name_mapping=name_map)
-        # Try up to 10 random pairs; skip any where either object has too few visible pixels
-        MIN_PIXELS = 400
-        q = gt_answer = vec = None
-        for _ in range(10):
+        history = _spatial_history_records(pipeline)
+        min_pixels = 400
+        plan: Optional[Dict[str, Any]] = None
+        for _ in range(16):
             _q = vqa.generate_random_question()
             m1 = vqa._get_instance_mask(_q.obj1)  # noqa: SLF001
             m2 = vqa._get_instance_mask(_q.obj2)  # noqa: SLF001
             if m1 is None or m2 is None:
                 continue
-            if int(m1.sum()) < MIN_PIXELS or int(m2.sum()) < MIN_PIXELS:
+            if int(m1.sum()) < min_pixels or int(m2.sum()) < min_pixels:
                 continue
-            q = _q
-            gt_answer = vqa.answer(q.obj1, q.obj2)
-            vec = gt_answer.vector  # camera-frame (obj1 - obj2)
+            gt_answer = vqa.answer(_q.obj1, _q.obj2)
+            candidate = _pair_gt_plan(vqa, _q, gt_answer.vector)
+            if candidate is None:
+                continue
+            if _pair_question_too_close(candidate, history):
+                continue
+            plan = candidate
             break
-        if q is None:
-            # Fallback: single-object left/right + upper/lower half question.
-            # Always answerable from bbox alone; acts as guaranteed floor question.
-            return _run_screen_half_fallback(pipeline, vqa, phase)
+        if plan is not None:
+            return _emit_spatial_pair_question(pipeline, vqa, plan, phase=phase)
+        print(f"    [INFO] spatial ({phase}): pair pixel layout repeats prior — using screen-half backup")
+        return _run_screen_half_fallback(pipeline, vqa, phase, history=history)
     except Exception as e:  # noqa: BLE001
         print(f"    [WARN] spatial relation skipped: {e}")
         return False
 
-    overlap, img_dx, img_dy, img_size, bbox1, bbox2 = _get_bbox_info(vqa, q.obj1, q.obj2)
 
-    involves_eef = q.obj1 == "end_effector" or q.obj2 == "end_effector"
-    dz_source = None
-    world_dz = None
-    if overlap:
-        if involves_eef:
-            try:
-                z1 = float(vqa._get_object_position(q.obj1)[2])  # noqa: SLF001
-                z2 = float(vqa._get_object_position(q.obj2)[2])  # noqa: SLF001
-                world_dz = z1 - z2
-                dz_source = "world_z"
-            except Exception:  # noqa: BLE001
-                pass
-        elif bbox1 is not None and bbox2 is not None:
-            world_dz = _bbox_ymin_dz(bbox1, bbox2)
-            dz_source = "bbox_ymin"
-
-    correct_x, wrong_x, correct_y, wrong_y, correct_z, wrong_z = _axis_directions(
-        vec, img_dx, img_dy, world_dz
-    )
-
-    if overlap:
-        # Pick dominant axis: camera-frame vec for left/right & front/back, world z for above/below
-        abs_lr = abs(float(vec[0]))
-        abs_fb = abs(float(vec[2]))
-        abs_ud = abs(world_dz) if world_dz is not None else 0.0
-        gt_axis = min(
-            ("x", abs_lr), ("z", abs_fb), ("y", abs_ud), key=lambda t: t[1]
-        )[0]
-        gt_phrase = {"x": correct_x, "y": correct_y, "z": correct_z}[gt_axis]
-    else:
-        # GT = most prominent 2D axis (left/right vs front/back)
-        abs_dx = abs(img_dx) / img_size if img_dx is not None else abs(float(vec[0]))
-        abs_dy = abs(img_dy) / img_size if img_dy is not None else abs(float(vec[2]))
-        if abs_dx >= abs_dy:
-            gt_phrase = correct_x
-            gt_axis = "x"
-        else:
-            gt_phrase = correct_z
-            gt_axis = "z"
-
-    # Always 4-choice: GT + 3 definitely-wrong distractors (wrong side of each axis)
-    all_phrases = [gt_phrase, wrong_x, wrong_y, wrong_z]
-    random.shuffle(all_phrases)
-    option_format = "<A|B|C|D>"
-
-    labels = [chr(ord("A") + i) for i in range(len(all_phrases))]
-    label_to_phrase = dict(zip(labels, all_phrases))
-    lines = [f"{lab}) {phrase}" for lab, phrase in zip(labels, all_phrases)]
-    gt_letter = labels[all_phrases.index(gt_phrase)]
-
-    try:
-        rgb = np.array(pipeline.get_camera_data()["rgb"], copy=True)
-    except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] spatial relation: no rgb ({e})")
-        return False
-
-    prompt = (
-        "You are given a robot-scene RGB image.\n"
-        "Use the camera viewpoint in the image: left/right are screen directions, "
-        "and front means closer to the camera.\n"
-        f"Question: {q.question}\n\n"
-        "Choose the option that BEST describes the spatial relationship visible in the image.\n"
-        + "\n".join(lines)
-        + "\n\nReturn exactly one line in this format:\nAnswer: <A|B|C|D>\nExample: Answer: B"
-    )
-
-    try:
-        response = pipeline._query_vlm(rgb, prompt, use_history=False)  # noqa: SLF001
-    except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] spatial relation VLM failed: {e}")
-        return False
-
-    pred = _parse_mcq_letter(response, len(labels))
-    pred_phrase = label_to_phrase.get(pred) if pred else None
-    ok = pred == gt_letter
-
-    entry: Dict[str, Any] = {
-        "question_type": "spatial_relation",
-        "floating": True,
-        "phase": phase,
-        "question": q.question,
-        "obj1": q.obj1,
-        "obj2": q.obj2,
-        "choices": label_to_phrase,
-        "gt_axis": gt_axis,
-        "masks_overlap": overlap,
-        "img_dx": round(img_dx, 1) if img_dx is not None else None,
-        "img_dy": round(img_dy, 1) if img_dy is not None else None,
-        "world_dz": round(world_dz, 4) if world_dz is not None else None,
-        "dz_source": dz_source,
-        "ground_truth_letter": gt_letter,
-        "ground_truth_phrase": gt_phrase,
-        "predicted_letter": pred,
-        "predicted_phrase": pred_phrase,
-        "correct": ok,
-        "raw_response": response,
-        "timestamp": time.time(),
-    }
-    pipeline.question_history.append(entry)
-    print(
-        f"    [INFO] spatial ({phase}): overlap={overlap} gt_axis={gt_axis} "
-        f"img_dx={img_dx} img_dy={img_dy} world_dz={world_dz} dz_src={dz_source} "
-        f"VLM={pred}({pred_phrase}) GT={gt_letter}({gt_phrase}) "
-        f"-> {'ok' if ok else 'miss'}"
-    )
-
-    try:
-        m1 = vqa._get_instance_mask(q.obj1)  # noqa: SLF001
-        m2 = vqa._get_instance_mask(q.obj2)  # noqa: SLF001
-        bbox1_raw = vqa._mask_to_bbox(m1) if m1 is not None else None  # noqa: SLF001
-        bbox2_raw = vqa._mask_to_bbox(m2) if m2 is not None else None  # noqa: SLF001
-        annotated = _annotate_spatial_image(
-            rgb, q.question, label_to_phrase, gt_letter, pred,
-            overlap, gt_axis, bbox1_raw, bbox2_raw, q.obj1, q.obj2,
-        )
-        step = len([e for e in pipeline.question_history if e["question_type"] == "spatial_relation"])
-        pipeline._save_image(annotated, f"spatial_relation_{phase}_{step:02d}")  # noqa: SLF001
-    except Exception as e:  # noqa: BLE001
-        print(f"    [WARN] spatial relation: could not save annotated image ({e})")
-
-    return ok
-
-
-def _run_screen_half_fallback(pipeline: Any, vqa: Any, phase: str) -> bool:
+def _run_screen_half_fallback(
+    pipeline: Any,
+    vqa: Any,
+    phase: str,
+    *,
+    history: Optional[List[Dict[str, Any]]] = None,
+) -> bool:
     """
-    Guaranteed-floor spatial question: 'Is <object> in the left or right half of the image?'
-    (plus upper/lower as distractors).  GT is read directly from bbox centre — no pixel
-    threshold required, so this fires even when objects are mostly occluded.
+    Screen-half backup when pair questions repeat or pixel layout is too close.
+
+    Picks the most visible object whose (obj, gt_phrase) has not been used yet.
     """
     import random as _random
     import time as _time
 
-    # Find the most visible object (most mask pixels, even tiny)
-    best_obj, best_mask, best_bbox = None, None, None
-    best_count = 0
+    hist = history if history is not None else _spatial_history_records(pipeline)
+    ranked: List[Tuple[int, str, Any, Tuple[int, int, int, int]]] = []
     for obj in vqa.available_objects:
+        if obj == "end_effector":
+            continue
         try:
             m = vqa._get_instance_mask(obj)  # noqa: SLF001
             if m is None:
                 continue
             cnt = int(m.sum())
-            if cnt > best_count:
-                best_count = cnt
-                best_obj = obj
-                best_mask = m
-                best_bbox = vqa._mask_to_bbox(m)  # noqa: SLF001
+            if cnt < 10:
+                continue
+            bbox = vqa._mask_to_bbox(m)  # noqa: SLF001
+            if bbox is None:
+                continue
+            ranked.append((cnt, obj, m, bbox))
         except Exception:  # noqa: BLE001
             continue
+    ranked.sort(key=lambda t: t[0], reverse=True)
 
-    if best_obj is None or best_bbox is None or best_count < 10:
+    if not ranked:
         print("    [INFO] spatial fallback: no object mask found, skipping")
         return False
 
-    x1, y1, x2, y2 = best_bbox
-    cx_obj = 0.5 * (x1 + x2)
-    cy_obj = 0.5 * (y1 + y2)
-    h, w = best_mask.shape
+    best_obj = best_mask = best_bbox = None
+    gt_phrase = gt_letter = None
+    label_to_phrase: Dict[str, str] = {}
+    lines: List[str] = []
+    question = ""
 
-    lr_gt = "left half" if cx_obj < w / 2 else "right half"
-    lr_wrong = "right half" if cx_obj < w / 2 else "left half"
-    ud_gt = "upper half" if cy_obj < h / 2 else "lower half"
-    ud_wrong = "lower half" if cy_obj < h / 2 else "upper half"
+    for _cnt, obj, mask, bbox in ranked:
+        x1, y1, x2, y2 = bbox
+        cx_obj = 0.5 * (x1 + x2)
+        cy_obj = 0.5 * (y1 + y2)
+        h, w = mask.shape
 
-    # Dominant axis determines GT phrase; the other axis provides one distractor
-    lr_frac = abs(cx_obj - w / 2) / (w / 2)
-    ud_frac = abs(cy_obj - h / 2) / (h / 2)
-    if lr_frac >= ud_frac:
-        gt_phrase = lr_gt
-        distractors = [lr_wrong, ud_gt, ud_wrong]
-    else:
-        gt_phrase = ud_gt
-        distractors = [ud_wrong, lr_gt, lr_wrong]
+        lr_gt = "left half" if cx_obj < w / 2 else "right half"
+        lr_wrong = "right half" if cx_obj < w / 2 else "left half"
+        ud_gt = "upper half" if cy_obj < h / 2 else "lower half"
+        ud_wrong = "lower half" if cy_obj < h / 2 else "upper half"
 
-    all_phrases = [gt_phrase] + distractors
-    _random.shuffle(all_phrases)
-    labels = [chr(ord("A") + i) for i in range(4)]
-    label_to_phrase = dict(zip(labels, all_phrases))
-    gt_letter = labels[all_phrases.index(gt_phrase)]
-    lines = [f"{lab}) {phrase}" for lab, phrase in zip(labels, all_phrases)]
+        lr_frac = abs(cx_obj - w / 2) / (w / 2)
+        ud_frac = abs(cy_obj - h / 2) / (h / 2)
+        if lr_frac >= ud_frac:
+            cand_gt = lr_gt
+            distractors = [lr_wrong, ud_gt, ud_wrong]
+        else:
+            cand_gt = ud_gt
+            distractors = [ud_wrong, lr_gt, lr_wrong]
 
-    question = f"Is {best_obj} in the left or right half of the image?"
+        if _screen_half_too_close(obj, cand_gt, hist):
+            continue
+
+        all_phrases = [cand_gt] + distractors
+        _random.shuffle(all_phrases)
+        labels = [chr(ord("A") + i) for i in range(4)]
+        label_to_phrase = dict(zip(labels, all_phrases))
+        gt_phrase = cand_gt
+        gt_letter = labels[all_phrases.index(cand_gt)]
+        lines = [f"{lab}) {phrase}" for lab, phrase in zip(labels, all_phrases)]
+        question = f"Is {obj} in the left or right half of the image?"
+        best_obj, best_mask, best_bbox = obj, mask, bbox
+        break
+
+    if best_obj is None or gt_phrase is None or gt_letter is None:
+        print("    [INFO] spatial fallback: all candidates too close to prior, skipping")
+        return False
+
     prompt = (
         "You are given a robot-scene RGB image.\n"
         f"Question: {question}\n\n"
         "Choose the option that BEST describes where the object is in the image.\n"
         + "\n".join(lines)
-        + "\n\nReturn exactly one line in this format:\nAnswer: <A|B|C|D>\nExample: Answer: B"
+        + "\n\nYour final answer must be on the last line in this format:\nAnswer: <A|B|C|D>\nExample: Answer: B"
     )
 
     try:
@@ -437,6 +565,7 @@ def _run_screen_half_fallback(pipeline: Any, vqa: Any, phase: str) -> bool:
         "phase": phase,
         "question": question,
         "obj1": best_obj,
+        "obj2": None,
         "choices": label_to_phrase,
         "gt_axis": "screen_half",
         "masks_overlap": False,
@@ -453,4 +582,22 @@ def _run_screen_half_fallback(pipeline: Any, vqa: Any, phase: str) -> bool:
         f"    [INFO] spatial fallback ({phase}): obj={best_obj} "
         f"GT={gt_letter}({gt_phrase}) VLM={pred} -> {'ok' if ok else 'miss'}"
     )
+    try:
+        annotated = _annotate_spatial_image(
+            rgb,
+            question,
+            label_to_phrase,
+            gt_letter,
+            pred,
+            False,
+            "screen_half",
+            best_bbox,
+            None,
+            best_obj,
+            "",
+        )
+        step = len([e for e in pipeline.question_history if e["question_type"] == "spatial_relation"])
+        pipeline._save_image(annotated, f"spatial_relation_{phase}_{step:02d}")  # noqa: SLF001
+    except Exception as e:  # noqa: BLE001
+        print(f"    [WARN] spatial fallback: could not save annotated image ({e})")
     return ok

@@ -54,7 +54,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # ── Closed-loop placement ─────────────────────────────────────────────────
     parser.add_argument("--closed-loop-placement", action="store_true")
-    parser.add_argument("--closed-loop-max-steps", type=int, default=8)
+    parser.add_argument("--closed-loop-max-steps", type=int, default=6)
     parser.add_argument("--closed-loop-grid-n", type=int, default=8, choices=[5, 8, 10])
     parser.add_argument("--closed-loop-connectivity", type=int, default=4, choices=[4, 8])
     parser.add_argument("--wrist-rotation", action="store_true",
@@ -128,7 +128,7 @@ def main() -> None:
             action_recognition_frequency=int(args.action_recognition_frequency),
             action_recognition_debug=bool(args.action_recognition_debug),
             closed_loop_placement=bool(args.closed_loop_placement),
-            closed_loop_max_steps=int(args.closed_loop_max_steps or 8),
+            closed_loop_max_steps=int(args.closed_loop_max_steps or 6),
             closed_loop_grid_n=int(args.closed_loop_grid_n or 8),
             closed_loop_connectivity=int(args.closed_loop_connectivity or 4),
             floating_at_settle=bool(args.floating_at_settle),

@@ -170,7 +170,7 @@ def run_task_completion_question(
         "B. Complete and successful — the object has been released and is correctly placed "
         f"({placement_hint})\n"
         "C. Complete but failed — the object was released or dropped but is NOT correctly placed\n\n"
-        "Reply with a single letter A, B, or C after the word Answer:\n\nAnswer:"
+        "Your final answer must be on the last line in the format: Answer: <A|B|C>"
     )
 
     try:

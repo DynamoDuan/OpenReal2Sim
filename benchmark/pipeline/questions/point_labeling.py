@@ -291,7 +291,7 @@ def run_point_labeling_question(
         "Which option lists exactly the dot(s) that lie ON the manipulated object? "
         "If none of the dots are on it, choose the 'none' option.\n\n"
         f"{opt_lines}\n\n"
-        "Answer with a single letter A, B, C, or D.\nAnswer:"
+        "Your final answer must be on the last line in the format: Answer: <A|B|C|D>"
     )
 
     try:

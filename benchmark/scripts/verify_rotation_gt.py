@@ -24,6 +24,7 @@ from benchmark.pipeline.questions.action_recognition import (
     _approach_axis_world,
     _gripper_tip_from_ee,
     explain_rotation_gt_cw,
+    wrist_delta_deg_for_screen_rotation,
 )
 
 
@@ -66,19 +67,27 @@ def main() -> int:
     print(f"grasp ee   = {ee.round(4).tolist()}")
     print(f"approach   = {approach.round(4).tolist()}")
 
-    for label, delta in [("CW", -args.wrist_deg), ("CCW", +args.wrist_deg)]:
+    for label in ("CW", "CCW"):
+        screen_cw = label == "CW"
+        delta, positive_is_cw = wrist_delta_deg_for_screen_rotation(
+            pl, ee, q_before, screen_cw=screen_cw, magnitude_deg=args.wrist_deg,
+        )
         q_after = _rotate_quat_around_approach(q_before, delta)
         d = explain_rotation_gt_cw(q_before, q_after, tip, pl)
-        print(f"\n--- sim wrist {label} ({delta:+.0f}° about approach) ---")
+        print(f"\n--- screen {label} → delta {delta:+.0f}° about approach ---")
+        print(f"  world-Z +approach = {'CW' if positive_is_cw else 'CCW'}")
         print(f"  |R_delta|        = {d['rot_deg']:.2f}°")
         print(f"  axis_world       = {d['axis_world']}")
         print(f"  signed about axis= {d['signed_deg']:+.2f}°")
         print(f"  axis_cam         = {d['axis_cam']}")
         print(f"  axis_cam_z       = {d['axis_cam_z']:+.4f}  "
               f"({'into screen' if d['axis_cam_z'] and d['axis_cam_z'] < 0 else 'out of screen'})")
-        print(f"  +angle on screen = {'CW' if d['positive_is_cw'] else 'CCW'}")
-        print(f"  GT (camera_axis) = {d['gt_label']}  (gt_cw={d['gt_cw']})")
-        print(f"  world-Z heuristic= {'CW' if d['world_z_heuristic_cw'] else 'CCW'}")
+        print(f"  world-Z +axis    = {'CW' if d['positive_is_cw'] else 'CCW'}")
+        print(f"  GT (world_z)     = {d['gt_label']}  (gt_cw={d['gt_cw']})")
+        cam_cw = None
+        if d["axis_cam_z"] is not None:
+            cam_cw = d["axis_cam_z"] < 0
+            print(f"  camera-axis ref  = {'CW' if cam_cw else 'CCW'}")
         cmd_gt = label == "CW"
         match = d["gt_cw"] == cmd_gt
         print(f"  command label    = {label}  match={match}")
