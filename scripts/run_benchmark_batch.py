@@ -57,22 +57,42 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+ALWAYS_FATAL = [
+    "FATAL ERROR",
+    "USD file not found",
+    "no suitable CUDA GPU",
+    "unrecognized arguments:",
+]
+CONDITIONALLY_FATAL = [
+    "Traceback",
+    "[ERROR]",
+]
+
+
 def semantic_status(log_text: str, run_output_dir: Path, key: str) -> tuple[bool, str]:
-    for marker in FAIL_MARKERS:
+    # Always-fatal markers (argparse failure, missing USD, etc.) can never produce
+    # a valid run.
+    for marker in ALWAYS_FATAL:
         if marker in log_text:
             return False, f"marker:{marker}"
 
     if "TASK COMPLETE" in log_text:
         return True, "ok"
 
-    # Fallback: some Isaac/Omni logs interleave large native outputs that may drop
-    # the final marker, while result artifacts are fully written.
+    # Artifact-based fallback: the run finished and wrote all three verdict files,
+    # even if it logged ``[ERROR] Motion planning ...`` along the way (which is a
+    # legitimate per-scene benchmark failure, not a framework error). This must
+    # be checked BEFORE the CONDITIONALLY_FATAL markers below.
     result_json = run_output_dir / f"{key}_results.json"
     episode_verdict = run_output_dir / "episode_verdict.json"
     pddl_verdict = run_output_dir / "pddl_direction_verdict.json"
-    if result_json.exists() and episode_verdict.exists() and pddl_verdict.exists():
+    pddl_rot = run_output_dir / "pddl_rotation_verdict.json"
+    if result_json.exists() and episode_verdict.exists() and (pddl_verdict.exists() or pddl_rot.exists()):
         return True, "artifact_complete"
 
+    for marker in CONDITIONALLY_FATAL:
+        if marker in log_text:
+            return False, f"marker:{marker}"
     return False, "missing_task_complete"
 
 
