@@ -2,9 +2,8 @@
 """
 VLM Server - Runs Qwen2-VL as a standalone service
 
-Usage:
-    cd /home/peiqiduan/OpenReal2Sim
-    /data/peiqiduan/miniconda3/envs/issaclab/bin/python benchmark/vlm_server.py --port 5000
+Usage (from repository root, with your Isaac Lab Python):
+    python benchmark/utils/vlm_server.py --port 5000
 """
 
 from __future__ import annotations

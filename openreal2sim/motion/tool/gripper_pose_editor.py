@@ -13,6 +13,7 @@ Usage:
 
 import json
 import argparse
+import os
 from pathlib import Path
 import numpy as np
 import trimesh
@@ -47,13 +48,62 @@ gripper_pose = np.eye(4, dtype=np.float32)
 scene_transform = np.eye(4, dtype=np.float32)
 
 
+class SceneLoadError(Exception):
+    """Expected scene loading errors that should not be reported as 500."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _candidate_outputs_roots() -> list[Path]:
+    roots: list[Path] = []
+    roots.append(Path.cwd() / "outputs")
+    roots.append(base_dir / "outputs")
+    if "OR2S_OUTPUTS_DIR" in os.environ:
+        roots.insert(0, Path(os.environ["OR2S_OUTPUTS_DIR"]))
+    # Keep insertion order and drop duplicates
+    uniq: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root.resolve()) if root.exists() else str(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(root)
+    return uniq
+
+
+def _find_scene_json(scene_key: str) -> Path | None:
+    for root in _candidate_outputs_roots():
+        candidate = root / scene_key / "simulation" / "scene.json"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _sample_available_scene_keys(limit: int = 12) -> list[str]:
+    for root in _candidate_outputs_roots():
+        if not root.exists():
+            continue
+        keys = sorted([p.name for p in root.iterdir() if p.is_dir()])
+        if keys:
+            return keys[:limit]
+    return []
+
+
 def load_scene_glb(scene_key: str):
     """Load scene GLB from simulation folder."""
-    base = Path.cwd()
-    scene_json_path = base / 'outputs' / scene_key / 'simulation' / 'scene.json'
-    
-    if not scene_json_path.exists():
-        raise FileNotFoundError(f"Scene JSON not found: {scene_json_path}")
+    scene_json_path = _find_scene_json(scene_key)
+    if scene_json_path is None:
+        roots = [str(p) for p in _candidate_outputs_roots()]
+        available = _sample_available_scene_keys()
+        hint = f" Available keys: {', '.join(available)}" if available else ""
+        raise SceneLoadError(
+            f"Scene JSON not found for key={scene_key}. Searched outputs roots: {roots}.{hint}",
+            status_code=404,
+        )
+    base = scene_json_path.parents[3]
     
     with open(scene_json_path, 'r') as f:
         scene_config = json.load(f)
@@ -62,6 +112,11 @@ def load_scene_glb(scene_key: str):
     bg_data = scene_config.get('background', {})
     bg_path = bg_data.get('registered') or bg_data.get('original')
     
+    if not bg_path:
+        raise SceneLoadError(
+            f"Background path missing in scene.json: {scene_json_path}",
+            status_code=422,
+        )
     if bg_path and bg_path.startswith('/app/'):
         bg_path = bg_path.replace('/app/', str(base) + '/')
     elif not Path(bg_path).is_absolute():
@@ -69,7 +124,7 @@ def load_scene_glb(scene_key: str):
     
     bg_path = Path(bg_path)
     if not bg_path.exists():
-        raise FileNotFoundError(f"Background GLB not found: {bg_path}")
+        raise SceneLoadError(f"Background GLB not found: {bg_path}", status_code=422)
     
     scene_mesh = trimesh.load(str(bg_path), force='mesh')
     if isinstance(scene_mesh, trimesh.Scene):
@@ -264,6 +319,8 @@ def api_load_scene():
             'gripper_pose': gripper_pose.tolist(),
             'scene_transform': scene_transform.tolist(),
         })
+    except SceneLoadError as e:
+        return jsonify({'error': str(e)}), e.status_code
     except Exception as e:
         import traceback
         error_msg = str(e)
