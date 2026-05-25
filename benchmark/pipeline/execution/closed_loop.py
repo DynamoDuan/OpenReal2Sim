@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -16,6 +16,7 @@ import torch
 
 from benchmark.pipeline.execution.grid import (
     clamp_move,
+    col_row_labels,
     goal_region_tiles,
     legal_moves,
     parse_planner_json_fields,
@@ -24,7 +25,7 @@ from benchmark.pipeline.execution.grid import (
     tile_center_pixel,
 )
 from benchmark.pipeline.execution.holding import verifier_holding as _verifier_holding
-from benchmark.pipeline.execution.holding import object_at_support_height as _object_at_support_height
+from benchmark.pipeline.execution.holding import fingertip_object_contact_forces, CONTACT_HOLD_FORCE_N
 
 # Shared hint for every closed-loop VLM poll (release / rotate / move / keypoint).
 _CLOSED_LOOP_FOV_HINT = (
@@ -49,7 +50,7 @@ class ClosedLoopConfig:
     placement_mode: str = "ee_com_xy_ground"
     place_direction: str = "right"
     placement_criterion: str = ""  # auto: from_initial | table_side | both
-    min_steps_before_release: int = 2
+    min_steps_before_release: int = 3
     task_description: str = ""
     # Floating VQA at each settle (not in IK, not PHASE 2 batch)
     floating_at_settle: bool = True
@@ -81,6 +82,8 @@ def _rotate_quat_around_approach(quat_wxyz: np.ndarray, delta_deg: float) -> np.
 def _parse_rotation_decision(response: str):
     """Return 'CW', 'CCW', or 'no' from VLM JSON response."""
     import json, re
+    if str(response or "").strip().startswith("ERROR:"):
+        return "no"
     raw = (response or "").strip()
     if "```" in raw:
         raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.MULTILINE)
@@ -109,8 +112,6 @@ def draw_grid_overlay(
     goal_tiles: Optional[Set[str]] = None,
 ) -> np.ndarray:
     """Draw N×N grid; highlight current (yellow), legal neighbors (green), goal region (cyan tint)."""
-    from benchmark.pipeline.execution.grid import col_row_labels
-
     h, w = image.shape[:2]
     annotated = image.copy()
     cols, _rows = col_row_labels(grid_n)
@@ -161,6 +162,9 @@ def _parse_release_decision(response: str) -> bool:
     import json
     import re
 
+    if str(response or "").strip().startswith("ERROR:"):
+        return False
+
     raw = (response or "").strip()
     # Strip markdown fences
     if "```" in raw:
@@ -188,30 +192,60 @@ def _sample_tile_keypoints(
     rgb_shape: Tuple[int, int, int],
     depth_2d: np.ndarray,
     grid_n: int,
-    num_samples: int = 5,
+    num_samples: int = 4,
 ) -> List[Tuple[int, int, float]]:
-    """Sample candidate pixels inside a tile. Returns list of (y, x, depth)."""
-    from benchmark.pipeline.execution.grid import col_row_labels
+    """Fixed sub-tile anchor pixels (stable for VLM + ground-plane IK). Returns (y, x, depth)."""
     h, w = rgb_shape[0], rgb_shape[1]
     cols, rows = col_row_labels(grid_n)
-    col_idx, row_idx = cols.index(tile[0]), rows.index(tile[1:] if len(tile) > 2 else tile[1])
+    col_idx = cols.index(tile[0])
+    row_idx = rows.index(tile[1:] if len(tile) > 2 else tile[1])
     x_min, x_max = col_idx * w // grid_n, (col_idx + 1) * w // grid_n
     y_min, y_max = row_idx * h // grid_n, (row_idx + 1) * h // grid_n
 
-    valid = []
-    for y in range(y_min, y_max):
-        for x in range(x_min, x_max):
-            d = float(depth_2d[y, x]) if 0 <= y < depth_2d.shape[0] and 0 <= x < depth_2d.shape[1] else 0.0
-            if np.isfinite(d) and d > 0.1:
-                valid.append((y, x, d))
+    def _median_depth(px: int, py: int, radius: int = 2) -> float:
+        x0, x1 = max(0, px - radius), min(w, px + radius + 1)
+        y0, y1 = max(0, py - radius), min(h, py + radius + 1)
+        patch = depth_2d[y0:y1, x0:x1]
+        valid = patch[np.isfinite(patch) & (patch > 1e-4)]
+        return float(np.median(valid)) if valid.size else 0.6
 
-    if not valid:
-        cy, cx = (y_min + y_max) // 2, (x_min + x_max) // 2
-        return [(cy, cx, 0.6)]
+    fracs = [(0.35, 0.35), (0.65, 0.35), (0.35, 0.65), (0.65, 0.65)]
+    out: List[Tuple[int, int, float]] = []
+    for fx, fy in fracs[: max(1, num_samples)]:
+        px = int(np.clip(x_min + (x_max - x_min) * fx, 0, w - 1))
+        py = int(np.clip(y_min + (y_max - y_min) * fy, 0, h - 1))
+        out.append((py, px, _median_depth(px, py)))
+    return out
 
-    rng = np.random.default_rng(42)
-    idxs = rng.choice(len(valid), size=min(num_samples, len(valid)), replace=False)
-    return [valid[i] for i in sorted(idxs)]
+
+def _pixel_to_ground_world(
+    pipeline: Any,
+    u: int,
+    v: int,
+    ground_z: float,
+) -> np.ndarray:
+    """Intersect the camera ray through pixel (u,v) with the horizontal ground plane Z."""
+    cam_origin = pipeline.camera.data.pos_w[0].cpu().numpy()
+    ray_cam = pipeline._deproject_pixel_to_3d(  # noqa: SLF001
+        np.array([float(u), float(v)], dtype=np.float32),
+        1.0,
+    )
+    ray_world = pipeline._camera_to_world(ray_cam)  # noqa: SLF001
+    ray_dir = np.asarray(ray_world, dtype=np.float64) - cam_origin
+    if abs(float(ray_dir[2])) < 1e-6:
+        pt = pipeline._deproject_pixel_to_3d(  # noqa: SLF001
+            np.array([float(u), float(v)], dtype=np.float32),
+            0.6,
+        )
+        return np.asarray(pipeline._camera_to_world(pt), dtype=np.float64)  # noqa: SLF001
+    t = (float(ground_z) - float(cam_origin[2])) / float(ray_dir[2])
+    if t <= 0:
+        pt = pipeline._deproject_pixel_to_3d(  # noqa: SLF001
+            np.array([float(u), float(v)], dtype=np.float32),
+            0.6,
+        )
+        return np.asarray(pipeline._camera_to_world(pt), dtype=np.float64)  # noqa: SLF001
+    return cam_origin + t * ray_dir
 
 
 _KP_COLORS = [
@@ -222,6 +256,53 @@ _KP_COLORS = [
 ]
 # Object COM projected to ground, then to camera — distinct from tile keypoint dots.
 _COM_GROUND_COLOR = (255, 0, 255)  # magenta (BGR)
+# COM / tile logic requires the ground projection to lie inside the image.
+_FOV_MARGIN_PX = 4
+# Robot mask area below this → treat arm as out of frame.
+_ROBOT_VISIBLE_FRAC = 0.005
+
+
+def _com_ground_uv_in_frame(
+    pipeline: Any,
+    ground_z: float,
+    width: int,
+    height: int,
+    *,
+    margin: int = _FOV_MARGIN_PX,
+) -> Optional[Tuple[int, int]]:
+    """COM-on-ground pixel if in front of camera and inside image bounds."""
+    uv = _object_com_ground_pixel(pipeline, ground_z)
+    if uv is None:
+        return None
+    u, v = uv
+    if u < margin or u >= width - margin or v < margin or v >= height - margin:
+        return None
+    return u, v
+
+
+def _closed_loop_fov_ok(
+    pipeline: Any,
+    width: int,
+    height: int,
+    ground_z: float,
+) -> Tuple[bool, str]:
+    """
+    Closed-loop VLM needs the object COM ground projection in-frame.
+
+    Also fail when both manipulated object and robot leave the camera view —
+    no meaningful visual state for grid / keypoint queries.
+    """
+    from benchmark.pipeline.questions.action_recognition import _mask_visibility_stats
+
+    cam = pipeline.get_camera_data()
+    robot_frac, obj_vis, _ = _mask_visibility_stats(pipeline, cam)
+    robot_vis = robot_frac > _ROBOT_VISIBLE_FRAC
+    com_uv = _com_ground_uv_in_frame(pipeline, ground_z, width, height)
+    if not obj_vis and not robot_vis:
+        return False, "object_and_robot_out_of_fov"
+    if com_uv is None:
+        return False, "com_projection_out_of_frame"
+    return True, "ok"
 
 
 def _object_com_ground_pixel(
@@ -312,6 +393,15 @@ def _verifier_place_success(
     }
 
 
+def _reference_depth_2d(pipeline: Any, live_depth: np.ndarray) -> np.ndarray:
+    """Prefer pre-task depth (initial, then Q1 park) over live frames with robot occlusion."""
+    for attr in ("initial_depth", "q1_depth"):
+        ref = getattr(pipeline, attr, None)
+        if ref is not None and np.asarray(ref).shape == np.asarray(live_depth).shape:
+            return np.asarray(ref, dtype=np.float64)
+    return np.asarray(live_depth, dtype=np.float64)
+
+
 def _tile_to_gripper_goal_world(
     pipeline: Any,
     tile: str,
@@ -320,9 +410,12 @@ def _tile_to_gripper_goal_world(
     depth_2d: np.ndarray,
     rgb_shape: Tuple[int, int, ...],
     override_pixel: Optional[Tuple[int, int]] = None,
+    *,
+    ground_z: Optional[float] = None,
 ) -> np.ndarray:
     """Map tile (or override pixel) → function-point world goal → gripper target."""
     h, w = rgb_shape[0], rgb_shape[1]
+    depth_ref = _reference_depth_2d(pipeline, depth_2d)
     if override_pixel is not None:
         tx_i, ty_i = int(np.clip(override_pixel[0], 0, w - 1)), int(np.clip(override_pixel[1], 0, h - 1))
     else:
@@ -333,23 +426,41 @@ def _tile_to_gripper_goal_world(
     def _median_depth(px: int, py: int, radius: int = 3) -> float | None:
         x0, x1 = max(0, px - radius), min(w, px + radius + 1)
         y0, y1 = max(0, py - radius), min(h, py + radius + 1)
-        patch = depth_2d[y0:y1, x0:x1]
+        patch = depth_ref[y0:y1, x0:x1]
         valid = patch[np.isfinite(patch) & (patch > 1e-4)]
         if valid.size == 0:
             return None
         return float(np.median(valid))
 
-    target_depth = _median_depth(tx_i, ty_i) or 0.6
     target_pixel = np.array([tx_i, ty_i], dtype=np.float32)
-    target_point_cam = pipeline._deproject_pixel_to_3d(target_pixel, target_depth)
-    target_point_3d = pipeline._camera_to_world(target_point_cam)
-    target_point_3d_raw = target_point_3d.copy()
+    placement_mode = str(waypoint_answer.get("placement_mode", "ee_com_xy_ground")).lower()
+
+    if ground_z is not None:
+        # Ray through the chosen pixel ∩ horizontal support plane — matches image direction.
+        target_point_3d_raw = np.asarray(
+            _pixel_to_ground_world(pipeline, tx_i, ty_i, float(ground_z)),
+            dtype=np.float64,
+        ).reshape(3)
+    else:
+        target_depth = _median_depth(tx_i, ty_i) or 0.6
+        target_point_cam = pipeline._deproject_pixel_to_3d(target_pixel, target_depth)  # noqa: SLF001
+        target_point_3d_raw = np.asarray(
+            pipeline._camera_to_world(target_point_cam),  # noqa: SLF001
+            dtype=np.float64,
+        ).reshape(3)
+
+    target_point_3d = target_point_3d_raw.copy()
 
     use_2d_alignment = bool(waypoint_answer.get("enable_2d_alignment", True))
-    if use_2d_alignment and pipeline.function_point_3d is not None:
+    if (
+        ground_z is None
+        and use_2d_alignment
+        and pipeline.function_point_3d is not None
+        and placement_mode != "ee_com_xy_ground"
+    ):
         cam_origin = pipeline.camera.data.pos_w[0].cpu().numpy()
-        ray_point_cam = pipeline._deproject_pixel_to_3d(target_pixel, 1.0)
-        ray_point_world = pipeline._camera_to_world(ray_point_cam)
+        ray_point_cam = pipeline._deproject_pixel_to_3d(target_pixel, 1.0)  # noqa: SLF001
+        ray_point_world = pipeline._camera_to_world(ray_point_cam)  # noqa: SLF001
         ray_dir = ray_point_world - cam_origin
         z_plane = float(pipeline.function_point_3d[2])
         if abs(ray_dir[2]) > 1e-6:
@@ -357,14 +468,22 @@ def _tile_to_gripper_goal_world(
             if t_hit > 0:
                 target_point_3d = cam_origin + t_hit * ray_dir
 
-    placement_mode = str(waypoint_answer.get("placement_mode", "ee_com_xy_ground")).lower()
     offset_pos = pipeline.grasp_offset  # ee - fp (or ee - com in COM mode)
     if placement_mode == "ee_com_xy_ground":
-        # COM mode: gripper_target[XY] = target_XY + (ee - obj_com)[XY]
-        # grasp_offset was recorded as ee_pos - obj_com in record_com_offset()
+        # COM mode: place COM on target ground XY. Use live (ee - com) so wrist
+        # rotation and in-flight coupling do not leave a stale grasp-time offset.
         gripper_target = np.array(target_point_3d_raw, dtype=np.float64)
-        gripper_target[0] = target_point_3d_raw[0] + float(offset_pos[0])
-        gripper_target[1] = target_point_3d_raw[1] + float(offset_pos[1])
+        try:
+            obj_com_now = (
+                pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
+            )
+            ee_pos_now = np.asarray(pipeline.get_ee_pose()[0], dtype=np.float64).reshape(3)
+            live_offset = ee_pos_now - obj_com_now
+            gripper_target[0] = target_point_3d_raw[0] + float(live_offset[0])
+            gripper_target[1] = target_point_3d_raw[1] + float(live_offset[1])
+        except Exception:
+            gripper_target[0] = target_point_3d_raw[0] + float(offset_pos[0])
+            gripper_target[1] = target_point_3d_raw[1] + float(offset_pos[1])
     elif pipeline.function_point_3d is not None:
         obj_com_now = pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
         ground_point_world = np.array(target_point_3d_raw, dtype=np.float64)
@@ -377,7 +496,7 @@ def _tile_to_gripper_goal_world(
     else:
         gripper_target = np.array(target_point_3d, dtype=np.float64) + np.array(offset_pos, dtype=np.float64)
 
-    target_ground_z = float(target_point_3d_raw[2])
+    target_ground_z = float(ground_z) if ground_z is not None else float(target_point_3d_raw[2])
     grasp_clearance_z = float(max(offset_pos[2], 0.0))
     extra = float(waypoint_answer.get("release_extra_clearance", 0.03))
     gripper_target[2] = target_ground_z + grasp_clearance_z + extra
@@ -437,28 +556,25 @@ def run_closed_loop_placement(
     rgb = camera_data["rgb"]
     depth = camera_data["depth"]
     depth_2d = depth.squeeze(-1) if depth.ndim == 3 else depth
+    depth_ref = _reference_depth_2d(pipeline, depth_2d)
     h, w = depth_2d.shape
 
-    # Initialize current tile: project (obj_com_x, obj_com_y, ground_z) to camera.
-    # Use the live object COM for XY (works in both COM mode and function-point mode),
-    # and obj_initial[2] for Z so the tile is consistent with how tile moves are
-    # computed (all target positions are at surface level).
+    # Ground Z for COM→tile projection (table height, not live COM Z).
     try:
         _obj_com_w = pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
-        _ground_z = float(obj_initial[2]) if obj_initial is not None else float(_obj_com_w[2])
-        _fp_ground = np.array([_obj_com_w[0], _obj_com_w[1], _ground_z], dtype=np.float64)
-        _func_cam = pipeline._world_to_camera(_fp_ground)
-        fx = pipeline.camera.data.intrinsic_matrices[0, 0, 0].item()
-        fy = pipeline.camera.data.intrinsic_matrices[0, 1, 1].item()
-        cx = pipeline.camera.data.intrinsic_matrices[0, 0, 2].item()
-        cy = pipeline.camera.data.intrinsic_matrices[0, 1, 2].item()
-        if _func_cam[2] < -1e-6:
-            u = fx * (_func_cam[0] / (-_func_cam[2])) + cx
-            v = cy - fy * (_func_cam[1] / (-_func_cam[2]))
-            current_tile = pixel_to_tile(u, v, w, h, grid_n)
-        else:
-            current_tile = pixel_to_tile(w / 2, h / 2, w, h, grid_n)
+        ground_z = float(obj_initial[2]) if obj_initial is not None else float(_obj_com_w[2])
     except Exception:
+        ground_z = float(obj_initial[2]) if obj_initial is not None else 0.0
+
+    def _sync_current_tile_from_com() -> Optional[Tuple[int, int]]:
+        """Yellow highlight follows live COM-on-ground projection, not last VLM move."""
+        nonlocal current_tile
+        com_uv = _com_ground_uv_in_frame(pipeline, ground_z, w, h)
+        if com_uv is not None:
+            current_tile = pixel_to_tile(com_uv[0], com_uv[1], w, h, grid_n)
+        return com_uv
+
+    if _sync_current_tile_from_com() is None:
         current_tile = pixel_to_tile(w / 2, h / 2, w, h, grid_n)
 
     print(
@@ -684,6 +800,8 @@ def run_closed_loop_placement(
             print(f"    [WARN] post-release lift failed: {_lift_e}")
 
         _settle(cfg.final_static_steps, gripper_open=True)
+        if pipeline.temporal_order_vqa_enabled:
+            pipeline.capture_temporal_order_frame("terminal")
         _run_episode_ar_backfill_if_needed()
         terminal = {
             "step": step_idx,
@@ -712,6 +830,11 @@ def run_closed_loop_placement(
     released = False
     wrist_rotated = False  # only rotate once per episode
 
+    _fov_ok, _fov_reason = _closed_loop_fov_ok(pipeline, w, h, ground_z)
+    if not _fov_ok:
+        print(f"[ClosedLoop] FOV check failed before start: {_fov_reason}", flush=True)
+        return _finalize_drop_or_release(0, reason="out_of_fov")
+
     import time as _time
     _step_t0 = _time.perf_counter()
     for step_idx in range(cfg.max_steps):
@@ -729,22 +852,32 @@ def run_closed_loop_placement(
             pipeline.capture_temporal_order_frame(f"settle_{step_idx}")
 
         if not released and not _verifier_holding(pipeline, object_com_initial=obj_initial):
-            if _object_at_support_height(pipeline, obj_initial):
-                try:
-                    from benchmark.pipeline.execution.holding import SUPPORT_Z_TOL_M
+            from benchmark.pipeline.execution.holding import gripper_is_closed
 
-                    obj_z = float(np.asarray(pipeline.get_object_pose(), dtype=np.float64).reshape(-1)[2])
-                    obj0_z = float(np.asarray(obj_initial, dtype=np.float64).reshape(-1)[2])
-                    dz_mm = abs(obj_z - obj0_z) * 1000.0
-                    print(
-                        f"  [ClosedLoop step {step_idx}] Drop detected (Z): "
-                        f"obj_z={obj_z:.4f} m, initial={obj0_z:.4f} m, "
-                        f"Δz={dz_mm:.1f} mm (tol={SUPPORT_Z_TOL_M * 1000:.0f} mm)",
-                        flush=True,
-                    )
-                except Exception:
-                    pass
+            forces = fingertip_object_contact_forces(pipeline)
+            gripper_closed = gripper_is_closed(pipeline)
+            if forces is not None:
+                f_l, f_r = forces
+                print(
+                    f"  [ClosedLoop step {step_idx}] Drop detected: "
+                    f"gripper_closed={gripper_closed} "
+                    f"L={f_l:.3f}N R={f_r:.3f}N (need >{CONTACT_HOLD_FORCE_N:.1f}N both)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  [ClosedLoop step {step_idx}] Drop detected (no object contact)",
+                    flush=True,
+                )
             return _finalize_drop_or_release(step_idx, reason="dropped")
+
+        _fov_ok, _fov_reason = _closed_loop_fov_ok(pipeline, w, h, ground_z)
+        if not _fov_ok:
+            print(
+                f"  [ClosedLoop step {step_idx}] Out of FOV ({_fov_reason}) — aborting",
+                flush=True,
+            )
+            return _finalize_drop_or_release(step_idx, reason="out_of_fov")
 
         if cfg.floating_at_settle:
             from benchmark.pipeline.schedule.at_settle import (
@@ -789,8 +922,12 @@ def run_closed_loop_placement(
                     task_completion=cfg.floating_at_settle and cfg.task_completion_at_settle,
                     task_completion_gt=q7_gt,
                 ),
-                point_labeling_rng=np.random.default_rng(43 + step_idx),
-                forward_dynamics_rng=np.random.default_rng(46 + step_idx),
+                point_labeling_rng=np.random.default_rng(
+                    int(getattr(pipeline, "question_seed", 0) or 0) + 43 + step_idx
+                ),
+                forward_dynamics_rng=np.random.default_rng(
+                    int(getattr(pipeline, "question_seed", 0) or 0) + 46 + step_idx
+                ),
                 used_ar_pair_ids=used_ar_pairs,
                 used_ar_before_ids=used_ar_before_ids,
             )
@@ -825,18 +962,20 @@ def run_closed_loop_placement(
             reason = "released" if released else "dropped"
             return _finalize_drop_or_release(step_idx, reason=reason)
 
+        camera_data = pipeline.get_camera_data()
+        rgb = camera_data["rgb"]
+        depth = camera_data["depth"]
+        depth_2d = depth.squeeze(-1) if depth.ndim == 3 else depth
+        depth_ref = _reference_depth_2d(pipeline, depth_2d)
+
         frame_for_overlay = (
             cur_snap.rgb if cur_snap is not None
-            else np.array(pipeline.get_camera_data()["rgb"], copy=True)
+            else np.array(rgb, copy=True)
         )
+        com_ground_uv = _sync_current_tile_from_com()
         legal = sorted(legal_moves(current_tile, grid_n, cfg.connectivity) - {"stay"})
         overlay = draw_grid_overlay(
             frame_for_overlay, grid_n, current_tile, legal, goal_tiles,
-        )
-        com_ground_uv = (
-            _object_com_ground_pixel(pipeline, ground_z)
-            if ground_z is not None
-            else None
         )
         if com_ground_uv is not None:
             _draw_com_ground_marker(overlay, com_ground_uv)
@@ -866,9 +1005,13 @@ def run_closed_loop_placement(
         )
         history_lines = []
         for prev in step_log:
+            if prev.get("wrist_rotation"):
+                action = f"wrist_{prev['wrist_rotation']}"
+            else:
+                action = prev.get("move", "stay")
             history_lines.append(
                 f"- step {prev['step']}: at {prev['current_tile']} → "
-                f"executed {prev.get('move')} (release={prev.get('release')})"
+                f"executed {action} (release={prev.get('release')})"
             )
         history_block = ""
         if history_lines:
@@ -897,20 +1040,22 @@ Return JSON only:
 {{"release": true or false, "reason": "<one sentence>"}}"""
 
         release_response = pipeline._query_vlm(query_image, release_prompt, use_history=False)
-        should_release = _parse_release_decision(release_response)
+        vlm_wants_release = _parse_release_decision(release_response)
+        should_release = vlm_wants_release
+
+        if should_release and step_idx < cfg.min_steps_before_release:
+            print(f"  [ClosedLoop step {step_idx}] release blocked: min_steps={cfg.min_steps_before_release} not reached")
+            should_release = False
 
         step_record = {
             "question_type": "closed_loop_planner",
             "step": step_idx,
             "current_tile": current_tile,
             "release": should_release,
+            "vlm_release": vlm_wants_release,
             "release_response": release_response,
             "timestamp": time.time(),
         }
-
-        if should_release and step_idx < cfg.min_steps_before_release:
-            print(f"  [ClosedLoop step {step_idx}] release blocked: min_steps={cfg.min_steps_before_release} not reached")
-            should_release = False
 
         print(
             f"  [ClosedLoop step {step_idx}] tile={current_tile} release={should_release}"
@@ -920,6 +1065,7 @@ Return JSON only:
             if not _move_world(
                 _tile_to_gripper_goal_world(
                     pipeline, current_tile, waypoint_answer, grid_n, depth_2d, rgb.shape,
+                    ground_z=ground_z,
                 ),
                 "pre_release",
                 gripper_open=False,
@@ -996,23 +1142,9 @@ Return JSON only:
                     if post_rot_snap is not None:
                         prev_snap = post_rot_snap
                         _record_snap(f"wrist_{rotation_decision}_s{step_idx}", post_rot_snap)
-                    # Recalculate current_tile from updated object COM after rotation.
-                    try:
-                        _obj_com_w = pipeline.object_prim.data.root_com_pos_w[0, :3].detach().cpu().numpy()
-                        _ground_z = float(obj_initial[2]) if obj_initial is not None else float(_obj_com_w[2])
-                        _fp_g = np.array([_obj_com_w[0], _obj_com_w[1], _ground_z], dtype=np.float64)
-                        _fc = pipeline._world_to_camera(_fp_g)
-                        _fx = pipeline.camera.data.intrinsic_matrices[0, 0, 0].item()
-                        _fy = pipeline.camera.data.intrinsic_matrices[0, 1, 1].item()
-                        _cx = pipeline.camera.data.intrinsic_matrices[0, 0, 2].item()
-                        _cy = pipeline.camera.data.intrinsic_matrices[0, 1, 2].item()
-                        if _fc[2] < -1e-6:
-                            _u = _fx * (_fc[0] / (-_fc[2])) + _cx
-                            _v = _cy - _fy * (_fc[1] / (-_fc[2]))
-                            current_tile = pixel_to_tile(_u, _v, w, h, grid_n)
-                            print(f"  [ClosedLoop] post-rotation tile={current_tile}")
-                    except Exception:
-                        pass
+                    com_uv = _sync_current_tile_from_com()
+                    if com_uv is not None:
+                        print(f"  [ClosedLoop] post-rotation tile={current_tile}")
                     # Rotation is atomic — skip move this step.
                     pipeline.question_history.append({
                         "question_type": "wrist_rotation",
@@ -1022,6 +1154,7 @@ Return JSON only:
                         "raw_response": rotation_response,
                     })
                     step_record["wrist_rotation"] = rotation_decision
+                    step_record["move"] = f"wrist_{rotation_decision}"
                     pipeline.question_history.append(step_record)
                     step_log.append(step_record)
                     continue
@@ -1086,7 +1219,7 @@ Rules:
             continue
 
         # ── QUERY 3: keypoint within target tile ──────────────────────────
-        tile_candidates = _sample_tile_keypoints(move, rgb.shape, depth_2d, grid_n, num_samples=4)
+        tile_candidates = _sample_tile_keypoints(move, rgb.shape, depth_ref, grid_n, num_samples=4)
         tile_annotated = _annotate_tile_keypoints(
             overlay.copy(), tile_candidates, com_ground_uv=com_ground_uv,
         )
@@ -1121,6 +1254,7 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
         gripper_goal = _tile_to_gripper_goal_world(
             pipeline, move, waypoint_answer, grid_n, depth_2d, rgb.shape,
             override_pixel=(kx, ky),
+            ground_z=ground_z,
         )
         if bool(cfg.planar_xy_only):
             carry_z = float(ee_pos[2])
@@ -1137,7 +1271,9 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
             if not _move_world(gripper_goal, f"descend_{move}", gripper_open=False, wait_steps=6):
                 print(f"  [WARN] descend to {move} failed — staying at {current_tile}, continuing")
                 continue
-        current_tile = move
+        com_uv = _sync_current_tile_from_com()
+        if com_uv is not None:
+            print(f"  [ClosedLoop step {step_idx}] post-move tile={current_tile} (target was {move})")
         ee_pos, ee_quat = pipeline.get_ee_pose()
 
         post_move_snap = capture_settle_snapshot(pipeline)
@@ -1152,6 +1288,8 @@ Return JSON only: {{"keypoint": <index 0-{len(tile_candidates)-1}>}}"""
             pipeline.capture_temporal_order_frame("action_mid_2")
         if "post_place" not in pipeline.temporal_order_frames:
             pipeline.capture_temporal_order_frame("post_place")
+        if "terminal" not in pipeline.temporal_order_frames:
+            pipeline.capture_temporal_order_frame("terminal")
     _run_episode_ar_backfill_if_needed()
     _record_closed_loop_episode(outcome="max_steps", success=False)
     pipeline.save_execution_video("closed_loop_placement_failed")

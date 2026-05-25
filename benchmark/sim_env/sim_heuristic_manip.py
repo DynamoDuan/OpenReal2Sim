@@ -523,14 +523,33 @@ class HeuristicManipulation(BaseSimulator):
         return obj_success
     
     def holding_is_success(self, force_threshold: float = 2.0) -> torch.Tensor:
-        """Env 0 only: both fingertips report contact force above ``force_threshold`` (N)."""
-        left = self.scene["contact_left"].data.net_forces_w[0]   # [N, 3]
-        right = self.scene["contact_right"].data.net_forces_w[0]
-        f_left = torch.norm(left, dim=-1).max()
-        f_right = torch.norm(right, dim=-1).max()
-        print(f"[INFO] finger forces L={f_left.item():.3f}N R={f_right.item():.3f}N (env 0)")
-        holding = (f_left > force_threshold) & (f_right > force_threshold)
-        return holding.view(1)
+        """Env 0: both fingertips report object-filtered contact above ``force_threshold`` (N)."""
+        f_left = self._finger_object_contact_force_n("contact_left")
+        f_right = self._finger_object_contact_force_n("contact_right")
+        print(
+            f"[INFO] finger↔object forces L={f_left:.3f}N R={f_right:.3f}N "
+            f"(threshold={force_threshold:.1f}N, env 0)",
+            flush=True,
+        )
+        holding = (f_left > force_threshold) and (f_right > force_threshold)
+        return torch.tensor([holding], device=self.sim.device, dtype=torch.bool)
+
+    def _finger_object_contact_force_n(self, sensor_key: str) -> float:
+        """Max norm (N) of filtered finger↔object contact; falls back to net_forces_w."""
+        sensor = self.scene[sensor_key]
+        data = sensor.data
+        fm = getattr(data, "force_matrix_w", None)
+        if fm is not None:
+            return float(torch.norm(fm[0], dim=-1).max().item())
+        net = data.net_forces_w[0]
+        return float(torch.norm(net, dim=-1).max().item())
+
+    def fingertip_object_contact_forces(self) -> tuple[float, float]:
+        """Left/right finger force (N) against the manipulated object."""
+        return (
+            self._finger_object_contact_force_n("contact_left"),
+            self._finger_object_contact_force_n("contact_right"),
+        )
     
     def is_success(self, position_threshold: float = 0.10, gripper_threshold: float = 0.10, holding_threshold: float = 0.02) -> torch.Tensor:
         """

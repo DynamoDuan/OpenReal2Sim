@@ -23,7 +23,7 @@ declare -a SERVERS=(
   "claude:${MODEL_CLAUDE:-claude-sonnet-4-20250514}"
   "openai:${MODEL_OPENAI:-gpt-4.1}"
   "gemini:${MODEL_GEMINI:-gemini-2.5-pro}"
-  "glm:${MODEL_GLM:-glm-4v-plus}"
+  "glm:${MODEL_GLM:-glm-4.6v-flash}"
   "qwen:${MODEL_QWEN:-qwen-vl-max}"
   "kimi:${MODEL_KIMI:-moonshot-v1-8k-vision-preview}"
 )

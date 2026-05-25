@@ -1,9 +1,9 @@
 """
 Temporal ordering question: given shuffled frames of a pick-place action, order them chronologically.
 
-Episode frames are collected into named slots during the run. At post-episode time the pool is
-deduplicated against the Reference (``initial``) and among itself, then a random subset (up to
-five) is shuffled for the VLM.
+Episode frames are collected into named slots during the run. At post-episode time we pick
+canonical stages (grasp → lift → action → terminal) when available, require at least four
+distinct panels, then shuffle them for the VLM.
 Ground truth is the true chronological order by slot rank.
 """
 
@@ -17,6 +17,8 @@ import cv2
 import numpy as np
 
 PANEL_LETTERS: List[str] = ["A", "B", "C", "D", "E"]
+_MIN_PANELS = 4
+_MAX_PANELS = 5
 
 # Temporal rank for named slots (higher = later in episode)
 _SLOT_RANK: Dict[str, int] = {
@@ -27,7 +29,20 @@ _SLOT_RANK: Dict[str, int] = {
     "action_mid_2":   60,
     "post_place":     70,
     "post_lift_final": 80,
+    "terminal":       90,
 }
+
+# Canonical episode stages for Q6 (first available slot per stage).
+_CANONICAL_STAGES: List[Tuple[str, List[str]]] = [
+    ("grasp", ["grasping", "pre_grasp"]),
+    ("lift", ["post_lift"]),
+    (
+        "action",
+        ["action_mid_1", "action_mid_2"]
+        + [f"settle_{i}" for i in range(12)],
+    ),
+    ("terminal", ["terminal", "post_lift_final", "post_place"]),
+]
 
 
 def _temporal_rank(slot: str) -> int:
@@ -77,17 +92,50 @@ def _select_frames(
     pool: List[Tuple[str, np.ndarray]],
     ref_frame: np.ndarray,
     rng: np.random.Generator,
-    n: int = 5,
+    n: int = _MAX_PANELS,
+    min_panels: int = _MIN_PANELS,
+    *,
+    dedup: bool = True,
 ) -> List[Tuple[str, np.ndarray]]:
-    """Dedup vs Reference + pool, random-sample up to ``n`` frames, sort by temporal rank."""
-    candidates = _dedup(list(pool), ref_frame=ref_frame)
-    if len(candidates) <= n:
-        selected = list(candidates)
-    else:
-        idx = rng.choice(len(candidates), size=n, replace=False)
-        selected = [candidates[i] for i in sorted(idx)]
+    """
+    Pick canonical grasp/lift/action/terminal stages first, then fill extras.
+    When ``dedup`` is False, keep every slot (no ref / inter-frame dedup).
+    """
+    del rng
+    by_slot = {slot: frame for slot, frame in pool}
+    selected: List[Tuple[str, np.ndarray]] = []
+    used: set[str] = set()
+
+    for _stage, candidates in _CANONICAL_STAGES:
+        ranked = sorted(candidates, key=_temporal_rank)
+        for slot in ranked:
+            if slot not in by_slot:
+                continue
+            frame = by_slot[slot]
+            if dedup and _is_dup_of_ref(frame, ref_frame):
+                continue
+            selected.append((slot, frame))
+            used.add(slot)
+            break
+
+    rest = sorted(
+        [(s, f) for s, f in pool if s not in used],
+        key=lambda x: _temporal_rank(x[0]),
+    )
+    for slot, frame in rest:
+        if len(selected) >= n:
+            break
+        if dedup and _is_dup_of_ref(frame, ref_frame):
+            continue
+        if dedup and _is_dup(frame, selected):
+            continue
+        selected.append((slot, frame))
+        used.add(slot)
+
     selected.sort(key=lambda x: _temporal_rank(x[0]))
-    return selected
+    if len(selected) < min_panels:
+        return selected
+    return selected[:n]
 
 
 def _panel_letter_range(n: int) -> str:
@@ -98,6 +146,10 @@ def _panel_letter_range(n: int) -> str:
 
 def _order_string(seq: List[str]) -> str:
     return " → ".join(seq)
+
+
+def _order_string_from_initial(seq: List[str]) -> str:
+    return "Initial → " + _order_string(seq)
 
 
 def _random_wrong_permutations(
@@ -135,7 +187,7 @@ def build_shuffled_panels(
 ) -> Tuple[List[np.ndarray], List[str], np.ndarray]:
     """
     Returns:
-      - vlm_images: [Reference, Panel A, Panel B, ...] as separate RGB frames
+      - vlm_images: [Initial, Panel A, Panel B, ...] as separate RGB frames
       - letters_in_time_order: chronological panel letters
       - composite: optional gallery image for saving/debug
     """
@@ -146,7 +198,7 @@ def build_shuffled_panels(
     if ref_img.ndim == 2:
         ref_img = np.stack([ref_img, ref_img, ref_img], axis=-1)
     ref_panel = cv2.resize(ref_img, (panel_w, panel_h))
-    _put_text_outlined(ref_panel, "Reference", (6, 28))
+    _put_text_outlined(ref_panel, "Initial", (6, 28))
 
     perm = rng.permutation(n)
     vlm_images = [ref_img.copy()]
@@ -198,10 +250,25 @@ def run_temporal_ordering_question(
     pool = [(slot, frame) for slot, frame in t.items() if slot != "initial" and frame is not None]
     pool.sort(key=lambda x: _temporal_rank(x[0]))
 
-    selected = _select_frames(pool, ref_frame, rng, n=5)
+    selected = _select_frames(
+        pool, ref_frame, rng, n=_MAX_PANELS, min_panels=_MIN_PANELS, dedup=True
+    )
+    if len(selected) < _MIN_PANELS:
+        selected = _select_frames(
+            pool, ref_frame, rng, n=_MAX_PANELS, min_panels=_MIN_PANELS, dedup=False
+        )
+        if len(selected) >= _MIN_PANELS:
+            print(
+                f"    [INFO] Q6 temporal order: using {len(selected)} panels without dedup "
+                f"(pool={[s for s,_ in pool]})",
+                flush=True,
+            )
 
-    if len(selected) < 2:
-        print(f"    [INFO] Q6 temporal order: skip ({len(selected)} frames selected, pool={[s for s,_ in pool]})")
+    if len(selected) < _MIN_PANELS:
+        print(
+            f"    [INFO] Q6 temporal order: skip ({len(selected)} panels, need {_MIN_PANELS}; "
+            f"pool={[s for s,_ in pool]})"
+        )
         return
 
     n_panels = len(selected)
@@ -219,7 +286,9 @@ def run_temporal_ordering_question(
         label = "ABCD"[i]
         if is_ok:
             correct_label = label
-        opt_labels.append(f"{label}. " + _order_string(list(perm_seq)) + " (earliest to latest)")
+        opt_labels.append(
+            f"{label}. " + _order_string_from_initial(list(perm_seq)) + " (earliest to latest)"
+        )
 
     td = (task_description or "").strip()
     lead = f"**Task:** {td}\n\n" if td else ""
@@ -229,7 +298,7 @@ def run_temporal_ordering_question(
         else "A robot performs one pick-and-place."
     )
     panel_desc = _panel_letter_range(n_panels)
-    image_map = "Image 1 is the **Reference** (initial scene before the robot moved). "
+    image_map = "Image 1 is **Initial** (scene before the robot moved). "
     for i in range(n_panels):
         image_map += f"Image {i + 2} is **Panel {PANEL_LETTERS[i]}**. "
     task_blurb = (
@@ -238,9 +307,9 @@ def run_temporal_ordering_question(
         + " "
         + image_map
         + f"The {n_panels} panels ({panel_desc}) were captured at different moments during the episode, "
-        "from before the grasp through lifting, carrying, placing, and final release. "
+        "from grasp through lifting, carrying, placing, and the final state. "
         "They are shown in a **shuffled** order; determine their **chronological** order "
-        f"({PANEL_LETTERS[0]}–{PANEL_LETTERS[n_panels - 1]} only), earliest to latest."
+        f"starting from Initial ({PANEL_LETTERS[0]}–{PANEL_LETTERS[n_panels - 1]} only), earliest to latest."
     )
     prompt = (
         task_blurb
@@ -259,10 +328,10 @@ def run_temporal_ordering_question(
     out_img = pipeline.output_dir / "temporal_ordering_panels.png"
     try:
         from benchmark.pipeline.questions.qa_overlay import stamp_qa
-        gt_str = f"{correct_label} ({_order_string(correct_seq)})"
+        gt_str = f"{correct_label} ({_order_string_from_initial(correct_seq)})"
         annotated = stamp_qa(
             composite,
-            f"Chronological order of panels {PANEL_LETTERS[0]}-{PANEL_LETTERS[n_panels - 1]}?",
+            f"Chronological order from Initial ({PANEL_LETTERS[0]}-{PANEL_LETTERS[n_panels - 1]})?",
             gt_str,
             pred,
             ok=ok,
@@ -275,10 +344,10 @@ def run_temporal_ordering_question(
         "question_type": "temporal_ordering",
         "floating": True,
         "task_description": td or None,
-        "ground_truth_note": "true time order of deduped random sample (up to 5); 4-way MCQ",
+        "ground_truth_note": f"chronological order of {_MIN_PANELS}+ canonical stage panels; 4-way MCQ",
         "selected_slots": [slot for slot, _ in selected],
         "correct_option": correct_label,
-        "chronological_order_panels": _order_string(correct_seq),
+        "chronological_order_panels": _order_string_from_initial(correct_seq),
         "pred_option": pred,
         "vlm_matches_gt": ok,
         "raw_response": raw,

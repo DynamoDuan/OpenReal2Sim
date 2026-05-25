@@ -3,9 +3,9 @@
 # Task wording in outputs/<key>/simulation/scene.json and tasks/<key>/task.json should be
 # PDDL-parseable by benchmark/sim_env/pddl/generator.py (run scripts/restate_openreal2sim_task_desc_for_pddl.py).
 keys:
-  - demo_image
+  # - demo_image
   - demo_video
-  - demo_genvideo
+  # - demo_genvideo
   - scene_00150
   - scene_00204
   - scene_00219
@@ -232,6 +232,7 @@ keys:
   - video_01044
   - video_01047
   - video_01048
+
 
 # global settings, can be overridden by local settings
 global:

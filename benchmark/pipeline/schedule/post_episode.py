@@ -34,6 +34,8 @@ def run_post_episode_questions(
     Returns the PDDL verdict path (or None on failure).
     """
     print("\n[POST] Q6 temporal ordering...")
+    if getattr(pipeline, "temporal_order_vqa_enabled", False):
+        pipeline.capture_temporal_order_frame("terminal")
     try:
         from benchmark.pipeline.questions.temporal_ordering import run_temporal_ordering_question
         _rng_q6 = np.random.default_rng(episode_seed) if episode_seed is not None else np.random.default_rng()

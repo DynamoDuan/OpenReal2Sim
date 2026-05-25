@@ -27,6 +27,7 @@ from benchmark.pipeline.questions.action_recognition import (
     _draw_rotation_mcq,
     _gt_cw_camera_frame,
     _parse_task_rotation_command,
+    _rotation_mcq_allowed,
     _resolve_gt_cw_from_command,
     _rotation_delta_signed_deg,
     Q4_ARROW_COLOR_NAMES,
@@ -411,6 +412,31 @@ class TestDrawRotationMcq:
         )
         assert color in Q4_ARROW_COLOR_NAMES
         assert img.shape == FAKE_IMG.shape
+
+
+# ---------------------------------------------------------------------------
+# translation vs rotation MCQ selection
+# ---------------------------------------------------------------------------
+
+class TestRotationMcqAllowed:
+    class _TaskPipeline:
+        def __init__(self, task_desc: str):
+            self.forward_dynamics_task_description = task_desc
+            self.question_history = []
+
+    def test_grid_move_placement_task_forbidden(self):
+        pl = self._TaskPipeline("Pick up the power adapter and place it to the left.")
+        assert not _rotation_mcq_allowed(
+            pl, "backfill_closed_loop_move_0_to_closed_loop_move_1"
+        )
+
+    def test_wrist_phase_allowed_without_rotate_in_task(self):
+        pl = self._TaskPipeline("Pick up the power adapter and place it to the left.")
+        assert _rotation_mcq_allowed(pl, "backfill_grasping_to_wrist_CCW_s0")
+
+    def test_rotate_in_task_allowed(self):
+        pl = self._TaskPipeline("Pick up the pen and rotate counter-clockwise.")
+        assert _rotation_mcq_allowed(pl, "closed_loop_settle_1")
 
 
 # ---------------------------------------------------------------------------

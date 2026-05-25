@@ -12,9 +12,9 @@ GT is determined purely geometrically — no text heuristics.
 
 from __future__ import annotations
 
-import random
 import re
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import cv2
@@ -202,6 +202,13 @@ Q4_ARROW_COLORS_RGB: Tuple[Tuple[int, int, int], ...] = (
 Q4_ARROW_COLOR_NAMES = ("green", "orange", "blue", "magenta")
 
 
+def _question_rng(pipeline: Any) -> np.random.Generator:
+    seed = getattr(pipeline, "question_seed", None)
+    if seed is not None:
+        return np.random.default_rng(int(seed))
+    return np.random.default_rng()
+
+
 def _q4_color_bgr(slot: int) -> Tuple[int, int, int]:
     r, g, b = Q4_ARROW_COLORS_RGB[slot]
     return (b, g, r)
@@ -212,6 +219,19 @@ Q4_ARROW_COLORS_BGR = tuple(_q4_color_bgr(i) for i in range(len(Q4_ARROW_COLORS_
 
 _ROTATION_MCQ_MIN_DEG = 8.0
 _ROTATION_ARC_SWEEP_DEG = 60.0
+
+
+def _rotation_mcq_allowed(pipeline: Any, move_phase: str) -> bool:
+    """
+    Rotation MCQ only when rotation was commanded — not from incidental IK on grid moves.
+
+    Allowed when move_phase tags a wrist step (``wrist_CCW``, etc.) or the task prompt
+    contains ``rotate``.
+    """
+    if _gt_cw_from_move_phase(move_phase) is not None:
+        return True
+    td = _task_description(pipeline).lower()
+    return "rotate" in td
 
 
 def _q4_color_legend() -> str:
@@ -284,13 +304,11 @@ def _save_ar_human_review(
     ok: bool,
     out_path: Any,
 ) -> None:
-    """Optional human-review PNG; VLM inputs are already logged as vlm_query_*.png."""
-    if not (
-        getattr(pipeline, "action_recognition_save_review", False)
-        or getattr(pipeline, "action_recognition_debug", False)
-    ):
-        return
+    """Save Q4 human-review overlay PNG (GT/pred/prompt below the before|after panel)."""
     from benchmark.pipeline.questions.qa_overlay import stamp_qa_below
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     review = stamp_qa_below(
         panel,
@@ -691,6 +709,7 @@ def _draw_rotation_mcq(
     Two 60° arc options (CW on the right, CCW on the left — non-overlapping)
     and two straight-arrow translation distractors.
     """
+    rng = _question_rng(pipeline) if pipeline is not None else np.random.default_rng()
     img = cv2.cvtColor(rgb.copy(), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
     margin = radius + 14
@@ -715,7 +734,7 @@ def _draw_rotation_mcq(
     )
 
     order = list(range(4))
-    random.shuffle(order)
+    rng.shuffle(order)
     gt_color: Optional[str] = None
 
     def _translation_distractor_dirs() -> Tuple[np.ndarray, np.ndarray]:
@@ -741,13 +760,13 @@ def _draw_rotation_mcq(
                     dn = float(np.linalg.norm(d))
                     if dn > 1e-3:
                         base = float(np.arctan2(d[1] / dn, d[0] / dn))
-                        off_a = np.radians(random.uniform(15.0, 55.0))
-                        off_b = np.radians(random.uniform(75.0, 140.0))
+                        off_a = np.radians(rng.uniform(15.0, 55.0))
+                        off_b = np.radians(rng.uniform(75.0, 140.0))
                         return _dir_from_angle(base + off_a), _dir_from_angle(base + off_b)
             except Exception:
                 pass
-        a1 = random.uniform(0.0, 2.0 * np.pi)
-        a2 = random.uniform(0.0, 2.0 * np.pi)
+        a1 = rng.uniform(0.0, 2.0 * np.pi)
+        a2 = rng.uniform(0.0, 2.0 * np.pi)
         return _dir_from_angle(a1), _dir_from_angle(a2)
 
     trans_dir_a, trans_dir_b = _translation_distractor_dirs()
@@ -813,7 +832,10 @@ def _emit_rotation_mcq(
             print(f"    [WARN] Q4 rotation: before/after too similar (mean_diff={mean_diff:.2f}), skipping")
         return False
 
-    gt_cw_source = "camera_axis"
+    cmd_cw = _resolve_gt_cw_from_command(pipeline, move_phase)
+    gt_cw_source = "command" if cmd_cw is not None else "camera_axis"
+    if cmd_cw is not None:
+        gt_cw = cmd_cw
     pivot = (
         np.asarray(tip_before, dtype=np.float64).reshape(3)
         if tip_before is not None
@@ -824,7 +846,7 @@ def _emit_rotation_mcq(
         if ee_pos_before is not None and ee_quat_before is not None
         else None
     )
-    if (
+    if cmd_cw is None and (
         ee_quat_before is not None
         and ee_quat_after is not None
         and pivot is not None
@@ -845,6 +867,12 @@ def _emit_rotation_mcq(
                 )
             return False
         gt_cw = resolved
+    if (
+        ee_quat_before is not None
+        and ee_quat_after is not None
+        and pivot is not None
+        and pipeline is not None
+    ):
         detail = explain_rotation_gt_cw(
             np.asarray(ee_quat_before, dtype=np.float64).reshape(4),
             np.asarray(ee_quat_after, dtype=np.float64).reshape(4),
@@ -858,9 +886,13 @@ def _emit_rotation_mcq(
             f"signed={detail['signed_deg']:+.1f}°  "
             f"axis_cam_z={detail['axis_cam_z']:+.3f}  "
             f"+axis→{'CW' if detail['positive_is_cw'] else 'CCW'}  "
-            f"→ GT={detail['gt_label']} (camera_axis)",
+            f"→ GT={'CW' if gt_cw else 'CCW'} ({gt_cw_source})",
             flush=True,
         )
+    elif cmd_cw is None:
+        if not quiet:
+            print(f"    [WARN] Q4 rotation: no command or pose GT for {move_phase}, skipping")
+        return False
 
     annotated, gt_color = _draw_rotation_mcq(
         rgb_before, center_px, gt_cw,
@@ -928,6 +960,8 @@ def _draw_arrow_mcq(
     origin_px: np.ndarray,
     gt_end_px: np.ndarray,
     arrow_len: int = 72,
+    *,
+    pipeline: Any = None,
 ) -> Tuple[np.ndarray, Optional[str]]:
     """
     Draw 4 arrows on rgb, all starting from origin_px.
@@ -937,6 +971,7 @@ def _draw_arrow_mcq(
 
     Returns (annotated_rgb_uint8, gt_color_name).
     """
+    rng = _question_rng(pipeline) if pipeline is not None else np.random.default_rng()
     img = cv2.cvtColor(rgb.copy(), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
 
@@ -949,7 +984,7 @@ def _draw_arrow_mcq(
     offsets = [0.0, np.pi / 2, np.pi, 3 * np.pi / 2]   # 0 = GT
 
     order = list(range(4))
-    random.shuffle(order)
+    rng.shuffle(order)
 
     gt_color: Optional[str] = None
 
@@ -1113,10 +1148,14 @@ def run_action_recognition_question(
             )
         return False
 
-    # Check rotation first: if significant, emit rotation MCQ regardless of displacement.
-    if ee_quat_before is not None and ee_quat_after is not None:
-        _rot_deg, _gt_cw, _axis_world = _rotation_delta_signed_deg(ee_quat_before, ee_quat_after)
-        if _gt_cw is not None:
+    disp_px = float(np.linalg.norm(uv_after - uv_before))
+    img_h, img_w = rgb_before.shape[:2]
+    min_disp_px = max(20.0, min(img_h, img_w) * 0.06)
+
+    # Rotation MCQ only when the task / move command says rotate (not incidental IK).
+    if _rotation_mcq_allowed(pipeline, move_phase) and ee_quat_before is not None and ee_quat_after is not None:
+        _rot_deg, _gt_cw_cam, _axis_world = _rotation_delta_signed_deg(ee_quat_before, ee_quat_after)
+        if _rot_deg >= _ROTATION_MCQ_MIN_DEG and (_gt_cw_cam is not None or _resolve_gt_cw_from_command(pipeline, move_phase) is not None):
             _ee_pos_before = (
                 np.asarray(ee_before, dtype=np.float64).reshape(-1)[:3]
                 if ee_before is not None else None
@@ -1124,7 +1163,7 @@ def run_action_recognition_question(
             return _emit_rotation_mcq(
                 pipeline, rgb_before, rgb_after, uv_before,
                 move_phase, move_substep_index, pair_gap_substeps,
-                _rot_deg, _gt_cw, debug,
+                _rot_deg, bool(_gt_cw_cam), debug,
                 quiet=quiet,
                 ee_pos_before=_ee_pos_before,
                 ee_quat_before=np.asarray(ee_quat_before, dtype=np.float64).reshape(4),
@@ -1137,11 +1176,13 @@ def run_action_recognition_question(
                 ),
                 axis_world=_axis_world,
             )
+    elif not _rotation_mcq_allowed(pipeline, move_phase) and not quiet:
+        print(
+            f"    [INFO] Q4: {move_phase} no rotate in task command → translation MCQ only",
+            flush=True,
+        )
 
-    # No significant rotation — require enough tip displacement for a visible arrow.
-    disp_px = float(np.linalg.norm(uv_after - uv_before))
-    img_h, img_w = rgb_before.shape[:2]
-    min_disp_px = max(20.0, min(img_h, img_w) * 0.06)
+    # Translation MCQ when displacement is large enough.
     if disp_px < min_disp_px:
         if not quiet:
             print(f"    [WARN] Q4: displacement {disp_px:.1f}px < {min_disp_px:.1f}px threshold, skipping")
@@ -1159,7 +1200,7 @@ def run_action_recognition_question(
         return False
 
     # ── draw arrows on before frame, build pair image ─────────────────────────
-    annotated, gt_color = _draw_arrow_mcq(rgb_before, uv_before, uv_after)
+    annotated, gt_color = _draw_arrow_mcq(rgb_before, uv_before, uv_after, pipeline=pipeline)
     if gt_color is None:
         if not quiet:
             print("    [WARN] Q4: arrow drawing failed, skipping")

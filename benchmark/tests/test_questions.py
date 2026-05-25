@@ -142,22 +142,35 @@ def test_random_wrong_permutations_count():
     for w in wrongs:
         assert w != correct
 
-def test_select_frames_dedup_then_sample():
+def test_select_frames_canonical_four_stages():
     rng = np.random.default_rng(0)
     ref = np.full((32, 32, 3), 0, dtype=np.uint8)
     pool = [
-        ("pre_grasp", np.full((32, 32, 3), 10, dtype=np.uint8)),  # near ref → drop
-        ("post_lift", np.full((32, 32, 3), 10, dtype=np.uint8)),  # dup of pre_grasp
-        ("settle_0", np.full((32, 32, 3), 50, dtype=np.uint8)),
+        ("pre_grasp", np.full((32, 32, 3), 5, dtype=np.uint8)),
+        ("grasping", np.full((32, 32, 3), 10, dtype=np.uint8)),
+        ("post_lift", np.full((32, 32, 3), 12, dtype=np.uint8)),
         ("settle_1", np.full((32, 32, 3), 80, dtype=np.uint8)),
-        ("settle_2", np.full((32, 32, 3), 120, dtype=np.uint8)),
-        ("post_place", np.full((32, 32, 3), 200, dtype=np.uint8)),
+        ("terminal", np.full((32, 32, 3), 200, dtype=np.uint8)),
     ]
-    selected = _select_frames(pool, ref, rng, n=5)
+    selected = _select_frames(pool, ref, rng)
     slots = [s for s, _ in selected]
-    assert "pre_grasp" not in slots
-    assert "post_lift" not in slots
     assert len(selected) == 4
+    assert slots == ["grasping", "post_lift", "settle_1", "terminal"]
+
+
+def test_select_frames_skips_ref_dupes():
+    rng = np.random.default_rng(0)
+    ref = np.full((32, 32, 3), 10, dtype=np.uint8)
+    pool = [
+        ("grasping", np.full((32, 32, 3), 10, dtype=np.uint8)),
+        ("post_lift", np.full((32, 32, 3), 50, dtype=np.uint8)),
+        ("settle_0", np.full((32, 32, 3), 80, dtype=np.uint8)),
+        ("terminal", np.full((32, 32, 3), 120, dtype=np.uint8)),
+    ]
+    selected = _select_frames(pool, ref, rng)
+    slots = [s for s, _ in selected]
+    assert "grasping" not in slots
+    assert len(selected) == 3
 
 def test_build_shuffled_panels_shape():
     frames = [
@@ -239,3 +252,19 @@ def test_rgb_is_informative_noisy_true():
 
 def test_rgb_is_informative_none():
     assert rgb_is_informative(None) == False
+
+
+# --- episode seed ---
+from benchmark.runner.episode_utils import episode_seed, model_seed_salt
+
+
+def test_model_seed_salt_offsets_per_model():
+    assert model_seed_salt(0, 0) == 0
+    assert model_seed_salt(0, 5) == 5
+    assert model_seed_salt(100, 2) == 102
+
+
+def test_episode_seed_differs_by_model_salt():
+    s0 = episode_seed("scene_00129", model_seed_salt(0, 0))
+    s1 = episode_seed("scene_00129", model_seed_salt(0, 1))
+    assert s0 != s1

@@ -171,22 +171,51 @@ def extract_tile_from_text(text: str, grid_n: int = 10) -> Optional[str]:
         return None
 
 
-def parse_planner_json_fields(text: str, grid_n: int = 10) -> dict:
-    """Best-effort parse of closed-loop planner VLM JSON / prose."""
+def _extract_json_object(text: str) -> dict:
+    """Parse JSON from raw VLM text (fenced block, inline object, or prose+JSON)."""
     import json
 
     raw = (text or "").strip()
-    data: dict = {}
-    try:
-        # strip markdown fences
-        if "```" in raw:
-            raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.MULTILINE)
-            raw = re.sub(r"\s*```\s*$", "", raw, flags=re.MULTILINE)
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        data = {}
+    if not raw:
+        return {}
+
+    candidates: List[str] = []
+    for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", raw, flags=re.IGNORECASE):
+        block = m.group(1).strip()
+        if block:
+            candidates.append(block)
+    candidates.append(raw)
+
+    for chunk in candidates:
+        try:
+            obj = json.loads(chunk)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        m_obj = re.search(r"\{[\s\S]*\}", chunk)
+        if m_obj:
+            try:
+                obj = json.loads(m_obj.group(0))
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return {}
+
+
+def parse_planner_json_fields(text: str, grid_n: int = 10) -> dict:
+    """Best-effort parse of closed-loop planner VLM JSON / prose."""
+    raw = (text or "").strip()
+    if raw.startswith("ERROR:"):
+        return {"move": "stay", "done": False, "success_state": "unknown"}
+    data = _extract_json_object(raw)
 
     move = data.get("move") or data.get("target_tile") or data.get("tile")
+    if move is None:
+        m_move = re.search(r'"move"\s*:\s*"([^"]+)"', raw, re.IGNORECASE)
+        if m_move:
+            move = m_move.group(1).strip().lower()
     if move is None:
         move = extract_tile_from_text(raw, grid_n)
     if isinstance(move, str) and move.lower() in ("stay", "s"):

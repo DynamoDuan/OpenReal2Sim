@@ -5,8 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmark.pipeline.execution.holding import (
-    object_at_support_height,
-    object_resting_on_support,
+    CONTACT_HOLD_FORCE_N,
     verifier_holding,
 )
 
@@ -25,6 +24,10 @@ class _FakeManip:
         import torch
 
         return torch.tensor([self._contact_hold])
+
+    def fingertip_object_contact_forces(self):
+        val = 5.0 if self._contact_hold else 0.1
+        return float(val), float(val)
 
 
 class _FakePipeline:
@@ -48,8 +51,8 @@ class _FakePipeline:
         return self._obj
 
 
-def test_no_contact_near_ee_is_not_holding():
-    """Old bug: 0.30 m EE–object fallback marked drops as in_progress."""
+def test_no_object_contact_is_not_holding():
+    """Weak finger↔object contact after drop must not count as grasp."""
     obj0 = np.array([2.43, -1.48, 0.107])
     pipe = _FakePipeline(
         contact_hold=False,
@@ -57,7 +60,6 @@ def test_no_contact_near_ee_is_not_holding():
         ee_pos=np.array([2.43, -1.48, 0.25]),
         obj_pos=np.array([2.43, -1.48, 0.107]),
     )
-    assert object_resting_on_support(pipe, obj0) is True
     assert verifier_holding(pipe, object_com_initial=obj0) is False
 
 
@@ -92,42 +94,28 @@ def test_weak_contact_after_drop_is_not_holding():
         ee_pos=np.array([2.43, -1.48, 0.25]),
         obj_pos=np.array([2.43, -1.48, 0.107]),
     )
-    assert object_at_support_height(pipe, obj0) is True
     assert verifier_holding(pipe, object_com_initial=obj0) is False
 
 
-def test_lifted_object_at_carry_height_is_holding_with_contact():
-    obj0 = np.array([2.43, -1.48, 0.107])
+def test_elevated_shelf_object_contact_is_holding():
+    """Shelf object: holding is contact-only (no Z-height check)."""
+    obj0 = np.array([2.70, -2.09, 0.243])
     pipe = _FakePipeline(
         contact_hold=True,
         finger_pos=0.0,
-        ee_pos=np.array([2.43, -1.48, 0.25]),
-        obj_pos=np.array([2.43, -1.48, 0.127]),
+        ee_pos=np.array([2.70, -2.09, 0.35]),
+        obj_pos=np.array([2.70, -2.09, 0.2486]),
     )
-    assert object_at_support_height(pipe, obj0) is False
     assert verifier_holding(pipe, object_com_initial=obj0) is True
 
 
-def test_carry_height_not_support_height():
-    """~1.4 cm above initial is still lifted, not a table drop."""
-    obj0 = np.array([2.43, -1.48, 0.107])
-    pipe = _FakePipeline(
-        contact_hold=True,
-        finger_pos=0.0,
-        ee_pos=np.array([2.43, -1.48, 0.25]),
-        obj_pos=np.array([2.43, -1.48, 0.1205]),
-    )
-    assert object_at_support_height(pipe, obj0) is False
-    assert verifier_holding(pipe, object_com_initial=obj0) is True
+def test_contact_threshold_constant():
+    assert CONTACT_HOLD_FORCE_N == 2.0
 
 
-def test_z_at_initial_beats_weak_contact():
-    """Drop: Z back on table even if sensors still report idle contact."""
-    obj0 = np.array([2.43, -1.48, 0.107])
-    pipe = _FakePipeline(
-        contact_hold=True,
-        finger_pos=0.0,
-        ee_pos=np.array([2.43, -1.48, 0.25]),
-        obj_pos=np.array([2.43, -1.48, 0.107]),
-    )
-    assert verifier_holding(pipe, object_com_initial=obj0) is False
+def test_parse_planner_json_fields_vlm_error_returns_stay():
+    from benchmark.pipeline.execution.grid import parse_planner_json_fields
+
+    parsed = parse_planner_json_fields("ERROR: HTTP 500", grid_n=10)
+    assert parsed["move"] == "stay"
+    assert parsed["success_state"] == "unknown"

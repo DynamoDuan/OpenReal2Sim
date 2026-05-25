@@ -59,12 +59,23 @@ fi
 
 export OK_TASK_DIR="${OK_TASK_DIR:-${REPO_ROOT}/ok_task}"
 export OK_TASK_ONLY="${OK_TASK_ONLY:-1}"
-mapfile -t ALL_KEYS < <(batch_list_keys "${PYTHON}")
-SCENE_COUNT="${MAX_SCENES}"
-if [[ "${SCENE_COUNT}" -gt "${#ALL_KEYS[@]}" ]]; then
+KEYS_FILE="${SUMMARY_DIR}/scene_keys.txt"
+mkdir -p "${LOG_DIR}" "${SUMMARY_DIR}"
+
+if [[ -n "${SCENE_KEYS:-}" ]]; then
+  # Space- or comma-separated explicit scene list, e.g. SCENE_KEYS="scene_00129 scene_00134 ..."
+  SCENE_KEYS="${SCENE_KEYS//,/ }"
+  printf '%s\n' ${SCENE_KEYS} > "${KEYS_FILE}"
+  mapfile -t ALL_KEYS < "${KEYS_FILE}"
   SCENE_COUNT="${#ALL_KEYS[@]}"
+else
+  mapfile -t ALL_KEYS < <(batch_list_keys "${PYTHON}")
+  SCENE_COUNT="${MAX_SCENES}"
+  if [[ "${SCENE_COUNT}" -gt "${#ALL_KEYS[@]}" ]]; then
+    SCENE_COUNT="${#ALL_KEYS[@]}"
+  fi
+  printf '%s\n' "${ALL_KEYS[@]:0:${SCENE_COUNT}}" > "${KEYS_FILE}"
 fi
-printf '%s\n' "${ALL_KEYS[@]:0:${SCENE_COUNT}}" > "${KEYS_FILE}"
 
 echo "[INFO] OUTPUT_TAG=${OUTPUT_TAG}  mode=scene-centric (1 bootstrap/scene, ${NUM_VLMS} VLM(s) sequential)"
 echo "[INFO] scenes=${SCENE_COUNT}  workers=${NUM_WORKERS}  GPUs=${GPUS}"

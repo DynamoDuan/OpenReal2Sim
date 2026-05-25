@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from isaaclab.utils.math import subtract_frame_transforms  # noqa: F401 (used in lift fallback)
 
+from benchmark.pipeline.execution.holding import CONTACT_HOLD_FORCE_N
+
 
 @dataclass
 class GraspFromJsonConfig:
@@ -45,7 +47,9 @@ def execute_grasp_from_task_json(
     """
     Execute pregrasp → grasp → close → lift using poses stored in task.json.
 
-    Returns (lifted: bool, obj_baseline_pos: np.ndarray).
+    Returns (holding: bool, obj_baseline_pos: np.ndarray).
+    Success is dual fingertip↔object contact above ``CONTACT_HOLD_FORCE_N``,
+    not z-lift alone (shelf / low-lift grasps still count when contact is strong).
     USD geometry encodes real-world position; object is never repositioned.
     """
     cfg = cfg or GraspFromJsonConfig()
@@ -156,13 +160,26 @@ def execute_grasp_from_task_json(
     print(f"[INFO] grasp-from-json: post-lift hold {cfg.post_lift_wait} substeps...")
     manip.wait(gripper_open=False, steps=int(cfg.post_lift_wait))
 
+    if pipeline is not None:
+        from benchmark.pipeline.sim_render_sync import sync_after_render_off_block
+
+        sync_after_render_off_block(manip, gripper_open=False)
+        pipeline.capture_temporal_order_frame("post_lift")
+
     manip.robot.update(dt=manip.sim.get_physics_dt())
     manip.object_prim.update(dt=manip.sim.get_physics_dt())
     obj_z_after = manip.object_prim.data.root_com_pos_w[:, 2]
     lift_delta = (obj_z_after - obj_z_before).mean().item()
-    lifted = lift_delta >= 0.3 * lift_height
+    z_lift_ok = lift_delta >= 0.3 * lift_height
+    try:
+        holding = bool(
+            manip.holding_is_success(force_threshold=CONTACT_HOLD_FORCE_N)[0].item()
+        )
+    except Exception:
+        holding = False
     print(
-        f"[INFO] grasp-from-json: object z-lift {lift_delta:.4f} m "
-        f"(threshold {0.3 * lift_height:.4f}) → {'SUCCESS' if lifted else 'FAIL'}"
+        f"[INFO] grasp-from-json: contact={'SUCCESS' if holding else 'FAIL'} "
+        f"(z-lift {lift_delta:.4f} m, threshold {0.3 * lift_height:.4f} m "
+        f"→ {'ok' if z_lift_ok else 'low'})"
     )
-    return bool(lifted), obj_baseline
+    return bool(holding), obj_baseline

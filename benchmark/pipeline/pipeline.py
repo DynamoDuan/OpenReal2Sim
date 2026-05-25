@@ -137,11 +137,16 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
         self.action_recognition_flag: bool = False
         self.action_recognition_frequency: int = 1
         self.action_recognition_debug: bool = False
+        self.action_recognition_save_review: bool = True
 
         # Temporal ordering: one 4-way MCQ / episode on temporal order of five stage frames
         self.temporal_order_vqa_enabled = True
         self.temporal_order_frames: Dict[str, np.ndarray] = {}
         self.grasping_snap: Optional[Any] = None  # SettleSnapshot at gripper-close (Q4 step -1)
+
+        # Clean-scene depth maps (robot absent / pre-task) for closed-loop keypoint deprojection.
+        self.initial_depth: Optional[np.ndarray] = None
+        self.q1_depth: Optional[np.ndarray] = None
 
         # Q7 task completion is floating at settle (Q2–Q5 bundle); see at_settle.py.
 
@@ -155,6 +160,7 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
         self.settle_scene: Any = None
         self.settle_task_config: Optional[Dict] = None
         self.settle_task_key: str = ""
+        self.question_seed: Optional[int] = None  # Q1/Q6/AR shuffle; set per VLM run
 
         print(f"[BenchmarkPipeline] Initialized with VLM server at {vlm_url}")
 
@@ -559,6 +565,7 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
             "action_mid_2",
             "post_place",
             "post_lift_final",
+            "terminal",
         ) and not slot.startswith("settle_"):
             return
         max_tries = 6
@@ -607,11 +614,13 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
         """
         print("[BenchmarkPipeline] Asking Q1: Grasp Selection...")
 
-        # Prepare image with candidates
-        camera_data = self.get_camera_data()
-        annotated = self._annotate_grasp_candidates(
-            camera_data["rgb"], candidates
-        )
+        # Prefer pre-parked Q1 frame (robot teleported +20 m) captured in Phase 0 setup.
+        q1_rgb = getattr(self, "q1_rgb", None)
+        if q1_rgb is not None:
+            rgb = np.asarray(q1_rgb, dtype=np.uint8)
+        else:
+            rgb = self.get_camera_data()["rgb"]
+        annotated = self._annotate_grasp_candidates(rgb, candidates)
 
         # Choices are colors (the dots/arrows on the image), not letters. Each
         # candidate is marked by a colored dot + an arrow showing the grasp
@@ -635,29 +644,37 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
         # Query VLM (clean image — prompt is text-only, not burned into pixels)
         response = self._query_vlm(vlm_image, prompt, use_history=False)
 
-        # Parse the chosen color. Prefer a color word after "Answer:"; fall back
-        # to the first color mentioned anywhere.
-        import re
-        low = str(response).lower()
-        ai = low.rfind("answer")
-        scan = low[ai:] if ai >= 0 else low
+        from benchmark.pipeline.vlm_mixin import is_vlm_error
+
         selected_idx = None
-        for idx, name in enumerate(color_names):
-            if re.search(rf"\b{name}\b", scan):
-                selected_idx = idx
-                break
-        if selected_idx is None:
+        if not is_vlm_error(response):
+            import re
+
+            low = str(response).lower()
+            ai = low.rfind("answer")
+            scan = low[ai:] if ai >= 0 else low
             for idx, name in enumerate(color_names):
-                if re.search(rf"\b{name}\b", low):
+                if re.search(rf"\b{name}\b", scan):
                     selected_idx = idx
                     break
-        if selected_idx is None:
+            if selected_idx is None:
+                for idx, name in enumerate(color_names):
+                    if re.search(rf"\b{name}\b", low):
+                        selected_idx = idx
+                        break
+
+        if is_vlm_error(response):
+            selected_label = "?"
+        elif selected_idx is None:
             selected_idx = 0
+            selected_label = color_names[0]
+        else:
+            selected_label = color_names[selected_idx]
 
         result = {
             "question_type": "grasp_selection",
             "selected_idx": selected_idx,
-            "selected_label": color_names[selected_idx],
+            "selected_label": selected_label,
             "raw_response": response,
             "timestamp": time.time(),
             "_annotated_rgb": vlm_image,
@@ -666,7 +683,9 @@ class BenchmarkPipeline(CameraMixin, VLMMixin, VisualizerMixin, PlacementMixin):
         }
 
         self.question_history.append(result)
-        print(f"  → Selected: {result['selected_label']} (candidate #{selected_idx})")
+        print(f"  → Selected: {result['selected_label']}" + (
+            "" if selected_idx is None else f" (candidate #{selected_idx})"
+        ))
 
         return result
 

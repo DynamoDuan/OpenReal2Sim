@@ -44,6 +44,11 @@ def episode_seed(key: str, salt: int = 0) -> int:
     return zlib.crc32(payload.encode()) & 0xFFFFFFFF
 
 
+def model_seed_salt(base_salt: int, model_index: int) -> int:
+    """Per-model question seed salt within one multi-VLM scene run."""
+    return int(base_salt) + int(model_index)
+
+
 def clear_pipeline_run_state(pipeline: Any) -> None:
     """Drop per-episode VLM + question state before a rerun on the same sim."""
     pipeline.vlm_conversation_history.clear()
@@ -55,6 +60,8 @@ def clear_pipeline_run_state(pipeline: Any) -> None:
 
     pipeline.q1_rgb = None
     pipeline.q1_segmask = None
+    pipeline.q1_depth = None
+    pipeline.initial_depth = None
     pipeline.grasp_time_ee_pose = None
     pipeline.function_point_3d = None
     pipeline.placement_debug_points = None
@@ -65,6 +72,8 @@ def clear_pipeline_run_state(pipeline: Any) -> None:
         "grasp_offset_depth",
         "com_offset",
         "recorded_com_offset",
+        "q1_depth",
+        "initial_depth",
     ):
         if hasattr(pipeline, attr):
             setattr(pipeline, attr, None)
@@ -114,11 +123,20 @@ def park_robot_capture_q1_and_initial(
     pipeline.q1_rgb = np.array(_q1_cam["rgb"], copy=True)
     _q1_seg = _q1_cam.get("segmask")
     pipeline.q1_segmask = np.array(_q1_seg, copy=True) if _q1_seg is not None else None
+    _q1_dep = _q1_cam.get("depth")
+    if _q1_dep is not None:
+        _qd = np.array(_q1_dep, copy=True)
+        pipeline.q1_depth = _qd.squeeze(-1) if _qd.ndim == 3 else _qd
 
     manip.reset()
     for _ in range(3):
         manip.step()
+    _init_cam = pipeline.get_camera_data()
     pipeline.capture_temporal_order_frame("initial")
+    _init_dep = _init_cam.get("depth")
+    if _init_dep is not None:
+        _id = np.array(_init_dep, copy=True)
+        pipeline.initial_depth = _id.squeeze(-1) if _id.ndim == 3 else _id
     manip.set_robot_pose(robot_pose)
 
 

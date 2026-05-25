@@ -62,6 +62,7 @@ class SceneCtx:
     ground_z: Optional[float] = None
     oid_to_index: Optional[Dict[str, int]] = None  # Maps oid (str) to prim index
     index_to_oid: Optional[Dict[int, str]] = None  # Maps prim index to oid (str)
+    manipulated_oid: Optional[str] = None  # Task manipulated object id (e.g. "1")
     robot_cfg_list: List[Dict] = None   
 
 _SCENE_CTX: Optional[SceneCtx] = None
@@ -272,16 +273,24 @@ def build_tabletop_scene_cfg(has_collision: bool = True):
         FRANKA_PANDA_HIGH_PD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
     )
 
-    # Per-finger contact sensors for the holding-success check.
+    # Per-finger contact sensors: force vs manipulated object only (force_matrix_w).
+    _obj_filter: List[str] = []
+    if C.manipulated_oid and C.oid_to_index:
+        _midx = C.oid_to_index.get(str(C.manipulated_oid))
+        if _midx is not None:
+            _obj_filter = [f"{{ENV_REGEX_NS}}/object_{int(_midx):02d}"]
+
     base_attrs["contact_left"] = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/panda_leftfinger",
         update_period=0.0,
         history_length=0,
+        filter_prim_paths_expr=_obj_filter,
     )
     base_attrs["contact_right"] = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/panda_rightfinger",
         update_period=0.0,
         history_length=0,
+        filter_prim_paths_expr=_obj_filter,
     )
 
     # Instantiate objects
@@ -299,6 +308,7 @@ def build_tabletop_scene_cfg(has_collision: bool = True):
                 mass_props=obj_mass_cfg,
                 rigid_props=obj_rigid_cfg,
                 collision_props=obj_colli_cfg,
+                activate_contact_sensors=True,
             ),
         )
 
@@ -389,6 +399,12 @@ def init_scene_from_scene_dict(
                 f"use_ground_plane=True but scene['plane']['simulation'] missing/invalid: {e}"
             )
 
+    manip_oid = str(
+        cfgs.get("demo_cfg", {}).get("manip_object_id", "")
+        or scene.get("manipulated_oid", "")
+        or ""
+    ).strip() or None
+
     # write global ctx (keep old fields the same)
     global _SCENE_CTX
     _SCENE_CTX = SceneCtx(
@@ -403,6 +419,7 @@ def init_scene_from_scene_dict(
         ground_z=ground_z,
         oid_to_index=oid_to_index,
         index_to_oid=index_to_oid,
+        manipulated_oid=manip_oid,
     )
 
     return {

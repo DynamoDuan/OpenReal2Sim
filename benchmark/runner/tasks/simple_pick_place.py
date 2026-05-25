@@ -39,6 +39,7 @@ from benchmark.runner.sim_bootstrap import bootstrap_manip_stack, get_project_ro
 from benchmark.runner.episode_utils import (
     clear_pipeline_run_state,
     episode_seed,
+    model_seed_salt,
     park_robot_capture_q1_and_initial,
     reset_sim_stack,
     vlm_tag_from_url,
@@ -106,7 +107,8 @@ def run(
     output_dir = project_root / "benchmark" / "output" / out_name
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"[INFO] Output directory: {output_dir}")
-    print(f"[INFO] episode seed salt={seed_salt}  q1_seed={episode_seed(key, seed_salt)}")
+    _question_seed = episode_seed(key, seed_salt)
+    print(f"[INFO] episode seed salt={seed_salt}  question_seed={_question_seed}")
 
     pipeline = BenchmarkPipeline(
         sim=sim,
@@ -119,6 +121,7 @@ def run(
         output_dir=str(output_dir),
         manip=manip,
     )
+    pipeline.question_seed = _question_seed
     pipeline.forward_dynamics_flag = bool(forward_dynamics_flag)
     pipeline.forward_dynamics_debug = bool(forward_dynamics_debug)
     pipeline.action_recognition_flag = bool(action_recognition_flag)
@@ -189,7 +192,7 @@ def run(
         print("=" * 70)
         # Per-scene seed (not a fixed constant) so the candidate->color shuffle and
         # distractor placement vary across scenes, instead of GT always being "green".
-        _q1_seed = episode_seed(key, seed_salt)
+        _q1_seed = _question_seed
         run_grasp_question(pipeline, task_config, key, np.random.default_rng(_q1_seed))
         _phase("Q1 done")
 
@@ -215,15 +218,23 @@ def run(
 
         pipeline.capture_temporal_order_frame("post_lift")
 
-        # quick grasp sanity check
-        ee_w = manip.robot.data.body_state_w[:, manip.robot_entity_cfg.body_ids[0], 0:7]
-        obj_w = manip.object_prim.data.root_com_pos_w[:, 0:3]
-        dist = torch.norm(obj_w[:, :3] - ee_w[:, :3], dim=1)[0].item()
-        lift_delta = float(obj_w[0, 2].item() - obj_initial[2]) if obj_initial is not None else 0.0
-        holding_ok = bool(manip.holding_is_success()[0].item())
-        print(f"    [INFO] post-grasp: dist={dist:.4f}m  lift_z={lift_delta:.4f}m  holding={holding_ok}")
-        if not (holding_ok or dist < 0.15 or lift_delta > 0.05):
-            print("    [ERROR] Grasp check failed")
+        # Grasp sanity check: dual fingertip↔object contact (not z-lift / EE distance).
+        from benchmark.pipeline.execution.holding import (
+            CONTACT_HOLD_FORCE_N,
+            fingertip_object_contact_forces,
+            verifier_holding,
+        )
+
+        forces = fingertip_object_contact_forces(pipeline)
+        holding_ok = verifier_holding(pipeline, object_com_initial=obj_initial)
+        if forces is not None:
+            f_l, f_r = forces
+            force_note = f"L={f_l:.3f}N R={f_r:.3f}N (need >{CONTACT_HOLD_FORCE_N:.1f}N both)"
+        else:
+            force_note = "contact sensors unavailable"
+        print(f"    [INFO] post-grasp: {force_note}  holding={holding_ok}")
+        if not grasp_ok or not holding_ok:
+            print("    [ERROR] Grasp check failed (no dual-fingertip object contact)")
             return 1
         print("    ✓ Grasp verified.")
 
@@ -349,7 +360,7 @@ def run(
         print("PHASE 2 — post-episode Q6")
         print("=" * 70)
 
-        _ep_seed = episode_seed(key, seed_salt)
+        _ep_seed = _question_seed
         pddl_path = run_post_episode_questions(
             pipeline,
             scene=env.scene,
@@ -399,7 +410,9 @@ def run_multi_vlm(
     """
     One Isaac process, one scene bootstrap, multiple VLM server URLs in sequence.
 
-    Each VLM run: env.reset + 20 m Q1 park + fresh pipeline state (same ``seed_salt``).
+    Each VLM run: env.reset + 20 m Q1 park + fresh pipeline state. Question
+    generation (Q1/Q6/AR shuffle, etc.) uses a distinct ``seed_salt`` per model:
+    ``base_seed_salt + model_index`` (default base 0 → salts 0..N-1).
     Outputs land in separate ``output/{key}_{tag}_{vlm_tag}/`` dirs.
     """
     if not vlm_urls:
@@ -450,11 +463,13 @@ def run_multi_vlm(
                 requests.post(f"{url.rstrip('/')}/reset", json={}, timeout=10)
             except Exception:
                 pass
+        model_salt = model_seed_salt(seed_salt, i)
+        print(f"    [INFO] question seed salt={model_salt} (base={seed_salt}, model_idx={i})")
         rc = run(
             key=key,
             vlm_url=url,
             vlm_tag=tag,
-            seed_salt=seed_salt,
+            seed_salt=model_salt,
             _stack=stack,
             **run_kwargs,
         )

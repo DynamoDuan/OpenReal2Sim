@@ -30,7 +30,7 @@ DEFAULT_MODELS = {
     "claude": "claude-sonnet-4-20250514",
     "openai": "gpt-4.1",
     "gemini": "gemini-2.5-pro",
-    "glm": "glm-4v-plus",
+    "glm": "glm-4.6v-flash",
     "qwen": "qwen-vl-max",
     "kimi": "moonshot-v1-8k-vision-preview",
     "grok": "grok-2-vision-1212",
@@ -115,6 +115,13 @@ class ApiVLMBackend:
                 if self.provider in OPENAI_COMPAT:
                     return self._query_openai_compat(prompt, images, history or [])
                 raise RuntimeError(f"Unsupported provider: {self.provider}")
+            except requests.HTTPError as exc:
+                last_err = exc
+                status = exc.response.status_code if exc.response is not None else None
+                if status in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                    time.sleep(min(2 ** (attempt + 1), 30))
+                    continue
+                break
             except Exception as exc:
                 last_err = exc
                 if attempt + 1 >= self.max_retries:
@@ -233,20 +240,33 @@ class ApiVLMBackend:
         history: List[dict],
     ) -> str:
         messages = self._openai_messages(prompt, images, history)
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": 1024,
+        }
+        # GLM vision models default to "thinking" mode; disable for benchmark latency.
+        if self.provider == "glm" and "v" in self.model.lower():
+            payload["thinking"] = {"type": "disabled"}
         resp = requests.post(
             f"{self._openai_base_url()}/chat/completions",
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
             },
-            json={
-                "model": self.model,
-                "messages": messages,
-                "max_tokens": 1024,
-            },
+            json=payload,
             timeout=self.timeout,
         )
-        resp.raise_for_status()
+        if not resp.ok:
+            detail = resp.text[:500]
+            try:
+                detail = resp.json().get("error", detail)
+            except Exception:
+                pass
+            raise requests.HTTPError(
+                f"{resp.status_code} {detail}",
+                response=resp,
+            )
         data = resp.json()
         return (data["choices"][0]["message"]["content"] or "").strip()
 

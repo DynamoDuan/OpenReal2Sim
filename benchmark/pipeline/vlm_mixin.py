@@ -13,6 +13,26 @@ from PIL import Image
 
 ImageInput = Union[np.ndarray, Sequence[np.ndarray]]
 
+VLM_COT_INSTRUCTION = (
+    "\n\nThink step by step before answering. "
+    "Write your reasoning first. "
+    "Your very last line must be the final answer in the format requested above "
+    "(e.g. Answer: ... or JSON only as specified)."
+)
+
+
+def append_vlm_cot(prompt: str) -> str:
+    """Append chain-of-thought instructions unless already present."""
+    if "Think step by step" in (prompt or ""):
+        return prompt
+    return (prompt or "").rstrip() + VLM_COT_INSTRUCTION
+
+
+def is_vlm_error(response: str) -> bool:
+    """True when the VLM server failed and returned a synthetic error string."""
+    return str(response or "").strip().startswith("ERROR:")
+
+
 class VLMMixin:
     # ============ VLM Communication ============
 
@@ -79,6 +99,7 @@ class VLMMixin:
         from datetime import datetime
 
         images = self._normalize_vlm_images(image)
+        prompt = append_vlm_cot(prompt)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         query_idx = len(self.vlm_queries)
 
@@ -113,14 +134,20 @@ class VLMMixin:
             if response.status_code == 200:
                 result = response.json().get("response", "")
             else:
-                print(f"  [Warning] VLM error: {response.status_code}")
+                err_detail = ""
+                try:
+                    err_body = response.json()
+                    err_detail = err_body.get("error") or err_body
+                except Exception:
+                    err_detail = (response.text or "")[:500]
+                print(f"  [Warning] VLM error: {response.status_code} — {err_detail}")
                 result = f"ERROR: HTTP {response.status_code}"
 
         except Exception as e:
             print(f"  [Warning] VLM query failed: {e}")
             result = f"ERROR: {str(e)}"
 
-        if use_history:
+        if use_history and not is_vlm_error(result):
             self._append_vlm_turn(
                 prompt=prompt,
                 response=result,
@@ -162,7 +189,9 @@ class VLMMixin:
         image_path = self.output_dir / f"vlm_simple_{query_idx:03d}_{timestamp}.png"
         Image.fromarray(image).save(image_path)
 
-        prompt = f"Select waypoint for task: {task} (num_candidates={num_candidates})"
+        prompt = append_vlm_cot(
+            f"Select waypoint for task: {task} (num_candidates={num_candidates})"
+        )
 
         try:
             import requests
