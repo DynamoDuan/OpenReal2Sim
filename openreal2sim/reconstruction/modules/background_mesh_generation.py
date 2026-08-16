@@ -30,7 +30,7 @@ import trimesh
 import yaml
 import pickle
 from PIL import Image
-
+from openreal2sim.reconstruction.modules.background_point_inpainting import segment_plane_numpy
 # ──────────────────── util ─────────────────────
 def get_boundary_edges(mesh: trimesh.Trimesh):
     edges = np.vstack([
@@ -187,10 +187,7 @@ def background_mesh_generation(keys, key_scene_dicts, key_cfgs):
         ground_mask = recon["ground_mask"]
         plane_pts = pmap[..., :3][ground_mask].reshape(-1, 3)
         plane_pts = plane_pts[np.all(np.isfinite(plane_pts), axis=1)]
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(plane_pts)
-        plane_model, _ = pcd.segment_plane(distance_threshold=0.01,
-                                           ransac_n=3, num_iterations=1000)
+        plane_model, _ = segment_plane_numpy(plane_pts, distance_threshold=0.01, ransac_n=3, num_iterations=1000)
         a, b, c, d = plane_model
         normal = np.array([a, b, c], np.float64)
         normal /= (np.linalg.norm(normal) + 1e-12)

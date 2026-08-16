@@ -295,6 +295,7 @@ def scenario_fdpose_optimization(keys, key_scene_dicts, key_cfgs):
                 shorter_side=None,
                 zfar=float("inf")
             )
+            import pdb; pdb.set_trace()
 
             mesh_path_tmp, tmpdir = convert_glb_to_obj_temp(mesh_in_path)
 
@@ -332,7 +333,6 @@ def scenario_fdpose_optimization(keys, key_scene_dicts, key_cfgs):
                     else:
                         pose = est.track_one(rgb=color, depth=depth, K=K_i,
                                              iteration=track_refine_iter)
-
                 all_poses.append(pose.reshape(4,4))
                 pose_prev = pose.reshape(4,4)
 

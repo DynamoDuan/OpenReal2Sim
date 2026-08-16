@@ -1,0 +1,121 @@
+SLURM_JOBID=13243174
+SLURM_JOB_NODELIST=oriong13
+SLURM_NNODES=1
+SLURMTMPDIR=
+working directory = /orion/data/recon3d/OpenReal2Sim
+NPROCS=1
+Tue Nov 18 15:04:29 2025       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.82.07              Driver Version: 580.82.07      CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA RTX A6000               On  |   00000000:61:00.0 Off |                  Off |
+| 30%   40C    P8             24W /  300W |       1MiB /  49140MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+/orion/u/yangyou/mambaforge/envs/torch2/bin/python benchmark/pose_estimation/eval_bop.py --dataset-name hope --split val
+/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/torch/cuda/__init__.py:61: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+  import pynvml  # type: ignore[import]
+/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/kornia/feature/lightglue.py:44: FutureWarning: `torch.cuda.amp.custom_fwd(args...)` is deprecated. Please use `torch.amp.custom_fwd(args..., device_type='cuda')` instead.
+  @torch.cuda.amp.custom_fwd(cast_inputs=torch.float32)
+Warp CUDA error: Failed to get driver entry point 'cuDeviceGetUuid' (CUDA error 1)
+Warp CUDA error: Function cuDeviceGetUuid_f: a suitable driver entry point was not found
+Warp CUDA error 36: API call is not supported in the installed CUDA driver (in function cuda_init, /builds/omniverse/warp/warp/native/warp.cu:247)
+Setting up a new session...
+Traceback (most recent call last):
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/connection.py", line 198, in _new_conn
+    sock = connection.create_connection(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/util/connection.py", line 85, in create_connection
+    raise err
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/util/connection.py", line 73, in create_connection
+    sock.connect(sa)
+ConnectionRefusedError: [Errno 111] Connection refused
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/connectionpool.py", line 787, in urlopen
+    response = self._make_request(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/connectionpool.py", line 493, in _make_request
+    conn.request(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/connection.py", line 494, in request
+    self.endheaders()
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/http/client.py", line 1278, in endheaders
+    self._send_output(message_body, encode_chunked=encode_chunked)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/http/client.py", line 1038, in _send_output
+    self.send(msg)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/http/client.py", line 976, in send
+    self.connect()
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/connection.py", line 325, in connect
+    self.sock = self._new_conn()
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/connection.py", line 213, in _new_conn
+    raise NewConnectionError(
+urllib3.exceptions.NewConnectionError: <urllib3.connection.HTTPConnection object at 0x7fc0701fd90>: Failed to establish a new connection: [Errno 111] Connection refused
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/requests/adapters.py", line 644, in send
+    resp = conn.urlopen(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/connectionpool.py", line 841, in urlopen
+    retries = retries.increment(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/urllib3/util/retry.py", line 519, in increment
+    raise MaxRetryError(_pool, url, reason) from reason  # type: ignore[arg-type]
+urllib3.exceptions.MaxRetryError: HTTPConnectionPool(host='localhost', port=8097): Max retries exceeded with url: /env/main (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7fc0701fd90>: Failed to establish a new connection: [Errno 111] Connection refused'))
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/visdom/__init__.py", line 756, in _send
+    return self._handle_post(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/visdom/__init__.py", line 720, in _handle_post
+    r = self.session.post(url, data=data)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/requests/sessions.py", line 637, in post
+    return self.request("POST", url, data=data, json=json, **kwargs)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/requests/sessions.py", line 589, in request
+    resp = self.send(prep, **send_kwargs)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/requests/sessions.py", line 703, in send
+    r = adapter.send(request, **kwargs)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/requests/adapters.py", line 677, in send
+    raise ConnectionError(e, request=request)
+requests.exceptions.ConnectionError: HTTPConnectionPool(host='localhost', port=8097): Max retries exceeded with url: /env/main (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7fc0701fd90>: Failed to establish a new connection: [Errno 111] Connection refused'))
+[Errno 111] Connection refused
+Visdom.setup_socket.<locals>.on_close() takes 1 positional argument but 3 were given
+Using /orion/u/yangyou/.cache/torch_extensions/py310_cu118 as PyTorch extensions root...
+Warp 1.5.1 initialized:
+   CUDA Toolkit 12.6, Driver 13.0
+   Devices:
+     "cpu"      : "x86_64"
+     "cuda:0"   : "NVIDIA RTX A6000" (47 GiB, sm_86, mempool enabled)
+   Kernel cache:
+     /orion/u/yangyou/.cache/warp/1.5.1
+Exception in user code:
+------------------------------------------------------------
+Traceback (most recent call last):
+  File "/orion/data/recon3d/OpenReal2Sim/benchmark/pose_estimation/eval_bop.py", line 33, in <module>
+    glctx   = dr.RasterizeCudaContext()
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/nvdiffrast/torch/ops.py", line 184, in __init__
+    self.cpp_wrapper = _get_plugin().RasterizeCRStateWrapper(cuda_device_idx)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/nvdiffrast/torch/ops.py", line 125, in _get_plugin
+    torch.utils.cpp_extension.load(name=plugin_name, sources=source_paths, extra_cflags=common_opts+cc_opts, extra_cuda_cflags=common_opts+['-lineinfo'], extra_ldflags=ldflags, with_cuda=True, verbose=True)
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/torch/utils/cpp_extension.py", line 1314, in load
+    return _jit_compile(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/torch/utils/cpp_extension.py", line 1721, in _jit_compile
+    _write_ninja_file_and_build_library(
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/torch/utils/cpp_extension.py", line 1803, in _write_ninja_file_and_build_library
+    verify_ninja_availability()
+  File "/orion/u/yangyou/mambaforge/envs/torch2/lib/python3.10/site-packages/torch/utils/cpp_extension.py", line 1852, in verify_ninja_availability
+    raise RuntimeError("Ninja is required to load C++ extensions")
+RuntimeError: Ninja is required to load C++ extensions
+Done

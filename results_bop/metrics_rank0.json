@@ -1,0 +1,15 @@
+{
+  "num_instances": 1404,
+  "acc_rot_15deg_percent": 99.35897435897436,
+  "acc_rot_10deg_percent": 96.86609686609687,
+  "acc_rot_5deg_percent": 86.96581196581197,
+  "acc_trans_15cm_percent": 100.0,
+  "acc_trans_10cm_percent": 99.85754985754986,
+  "acc_trans_5cm_percent": 99.71509971509973,
+  "acc_trans_2cm_percent": 99.57264957264957,
+  "median_angle_deg": 2.1666767597198486,
+  "median_trans_cm": 0.25305691361427307,
+  "dataset": "YCBV",
+  "process_id": 0,
+  "total_processes": 1
+}

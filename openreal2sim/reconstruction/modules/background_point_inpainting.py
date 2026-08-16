@@ -108,13 +108,113 @@ def depth_to_points(depth: np.ndarray, K: np.ndarray) -> np.ndarray:
     y = (jj.reshape(-1) - cy) * z / fy
     return np.stack([x, y, z], 1)
 
+def segment_plane_numpy(
+    points: np.ndarray, 
+    distance_threshold: float = 0.01, 
+    ransac_n: int = 3, 
+    num_iterations: int = 1000,
+    probability: float = 0.99999999
+) -> Tuple[np.ndarray, list]:
+    """
+    RANSAC plane segmentation implementation in pure NumPy.
+    """
+    n_points = points.shape[0]
+    if ransac_n < 3:
+        raise ValueError("ransac_n must be >= 3")
+    if n_points < ransac_n:
+        return np.zeros(4), []
+
+    best_plane = np.zeros(4)
+    best_inliers = []
+    best_fitness = -1.0
+    best_rmse = float('inf')
+
+    # break iteration logic
+    break_iteration = num_iterations
+    
+    for i in range(num_iterations):
+        if i > break_iteration:
+            break
+
+        # Sample ransac_n points
+        # Using randint is faster than choice for large arrays, but might have duplicates.
+        # For RANSAC, duplicates usually lead to degenerate planes which we handle.
+        idx = np.random.randint(0, n_points, ransac_n)
+        # check if degenerate
+        if ransac_n == 3:
+             if idx[0] == idx[1] or idx[0] == idx[2] or idx[1] == idx[2]:
+                 continue
+        
+        pts = points[idx]
+        
+        # Fit model
+        if ransac_n == 3:
+            p0, p1, p2 = pts[0], pts[1], pts[2]
+            v1 = p1 - p0
+            v2 = p2 - p0
+            normal = np.cross(v1, v2)
+            norm = np.linalg.norm(normal)
+            if norm < 1e-12:
+                continue
+            normal /= norm
+            d = -np.dot(normal, p0)
+            plane = np.array([normal[0], normal[1], normal[2], d])
+        else:
+            # General case SVD
+            c = np.mean(pts, axis=0)
+            u, s, vt = np.linalg.svd(pts - c, full_matrices=False)
+            normal = vt[-1]
+            d = -np.dot(normal, c)
+            plane = np.array([normal[0], normal[1], normal[2], d])
+
+        # Evaluate
+        # dists = |normal . p + d|
+        dists = np.abs(np.dot(points, plane[:3]) + plane[3])
+        inlier_mask = dists < distance_threshold
+        num_inliers = np.sum(inlier_mask)
+        
+        if num_inliers > best_fitness:
+             # Compute RMSE only if we have a better model (optimization)
+             rmse = np.sqrt(np.mean(dists[inlier_mask]**2))
+             
+             best_fitness = num_inliers
+             best_rmse = rmse
+             best_plane = plane
+             best_inliers = np.where(inlier_mask)[0] # keep as array or list
+
+             # Adaptive RANSAC
+             if best_fitness < n_points and best_fitness > 0:
+                 w = best_fitness / n_points
+                 p_out = 1 - w**ransac_n
+                 if p_out > 0:
+                     k = np.log(1 - probability) / np.log(p_out)
+                     break_iteration = min(break_iteration, int(k) + 1)
+
+        elif num_inliers == best_fitness:
+             rmse = np.sqrt(np.mean(dists[inlier_mask]**2))
+             if rmse < best_rmse:
+                 best_rmse = rmse
+                 best_plane = plane
+                 best_inliers = np.where(inlier_mask)[0]
+
+    # Final refinement using all inliers
+    if len(best_inliers) >= ransac_n:
+        pts_in = points[best_inliers]
+        c = np.mean(pts_in, axis=0)
+        cov = np.cov(pts_in.T)
+        vals, vecs = np.linalg.eigh(cov)
+        normal = vecs[:, 0] # smallest eigenvalue
+        d = -np.dot(normal, c)
+        best_plane = np.array([normal[0], normal[1], normal[2], d])
+
+    return best_plane, best_inliers
+
 def plane_fill(depth0, K, ground, obj):
     H,W=depth0.shape; fx,fy,cx,cy=K[0,0],K[1,1],K[0,2],K[1,2]
 
     # fit plane on ground region
     pts_ground = depth_to_points(depth0, K)[ground.ravel()]
-    pc = o3d.geometry.PointCloud(); pc.points = o3d.utility.Vector3dVector(pts_ground)
-    plane,_ = pc.segment_plane(distance_threshold=0.01, ransac_n=3, num_iterations=1000)
+    plane, _ = segment_plane_numpy(pts_ground, distance_threshold=0.01, ransac_n=3, num_iterations=1000)
     a,b,c,d = plane
 
     # intersect rays with plane inside the object mask
@@ -148,7 +248,7 @@ def background_point_inpainting(keys, key_scene_dicts, key_cfgs):
         key_cfg = key_cfgs[key]
         recon_dir = base_dir / "outputs" / key / "reconstruction"
         recon_dir.mkdir(parents=True, exist_ok=True)
-
+        
         if "recon" not in scene_dict:
             print(f"[Warning] [{key}] No 'recon' key found in scene.pkl; run background_pixel_inpainting first.")
             continue
